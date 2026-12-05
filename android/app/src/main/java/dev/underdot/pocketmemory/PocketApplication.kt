@@ -5,6 +5,7 @@ import android.util.Log
 import dev.underdot.pocketmemory.data.GraphStore
 import dev.underdot.pocketmemory.data.InMemoryGraphStore
 import dev.underdot.pocketmemory.data.RelateGraphStore
+import dev.underdot.pocketmemory.data.seedDemoIfEmpty
 import ai.relatedb.Database
 import java.io.File
 
@@ -15,6 +16,8 @@ class PocketApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         store = openStore()
+        runCatching { seedDemoIfEmpty(store) }
+            .onFailure { Log.w(TAG, "Demo seed failed", it) }
     }
 
     private fun openStore(): GraphStore {

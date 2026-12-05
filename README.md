@@ -14,7 +14,7 @@ The Java client is `ai.relatedb:relate` from `clients/java` at commit `787c69e99
 
 On Android the client loads the library by name through JNA's Android archive (`net.java.dev.jna:jna` AAR). `android.jar` has no `java.util.HexFormat`, so the build script replaces that one helper in the staged `NativeLoader` with the same lowercase hex. The staged sources are gitignored.
 
-Reads and writes are split with `Connection.classify`. `read_cypher` runs only a statement classified as `READ`. Anything else becomes a proposal. Approving a proposal is the only path that executes it, and on the Relate backend that run is a transaction (`begin` / `commit`, `rollback` on failure). The in-memory stub records the decision and does not execute Cypher.
+Reads and writes are split with `Connection.classify`. `read_cypher` runs only a statement classified as `READ`. Anything else becomes a proposal. On the Relate backend, Allow, Always allow similar, and a matching rule are the paths that execute it, each inside a transaction (`begin` / `commit`, `rollback` on failure). The in-memory stub records the decision and does not execute Cypher. A remembered rule is a `(:Rule)` node linked to the `(:Change)` that created it. The shape ignores literal values. DELETE and DETACH DELETE cannot be remembered.
 
 ## What is verified and what is stubbed
 
@@ -34,6 +34,10 @@ Not verified here:
 - A phone or emulator actually dialing the relay. The Worker and the Android client are implemented. Offline `get_schema` and `read_cypher` return `phone offline` because the snapshot in the Durable Object is AES-GCM ciphertext and the Worker has no key. See `relay/README.md`.
 
 The debug APK workflow builds the native library and uploads the APK. That checks the compile and the 16 KB alignment. It does not boot Android.
+
+The phone has a Settings screen for the relay URL and the phone token. The token is stored with EncryptedSharedPreferences and is not logged. Connect opens a foreground service so the socket can stay up with the screen off. Queued `propose_write` calls show up on Approvals with Allow, Always allow similar, and Reject. Always allow similar stores a `(:Rule)` linked to the `(:Change)` that created it. A later write from the same agent with the same shape (operations, labels, relationship types; not the literal values) is applied and logged as `auto-approved`. DELETE and DETACH DELETE are never auto-approved. The Rules screen lists rules, the auto-approve count, and a one-tap revoke. The first launch seeds a demo graph when the store is empty.
+
+`GET /` on the relay is a public status page for judges. See `relay/README.md`.
 
 ## Build
 
@@ -57,7 +61,7 @@ make demo
 
 | Path | Role |
 |---|---|
-| `android/app` | Compose UI: graph list, search and read-only Cypher, node and relationship edit, approvals |
+| `android/app` | Compose UI: graph, search, edit, approvals, rules, and relay settings |
 | `android/mcp` | MCP JSON-RPC (`POST /mcp`) and the `GraphStore` interface, including the in-memory stub |
 | `android/relate-client` | Upstream Java client, compiled into the app, plus JNA |
 | `scripts/build-relate-android.sh` | Pinned Relate checkout, `librelate_ffi.so`, Java sources |

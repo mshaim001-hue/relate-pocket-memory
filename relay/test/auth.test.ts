@@ -6,6 +6,8 @@ describe("auth", () => {
     expect(secretForPath("/phone")).toBe("PHONE_TOKEN");
     expect(secretForPath("/snapshot")).toBe("PHONE_TOKEN");
     expect(secretForPath("/mcp")).toBe("CLIENT_TOKEN");
+    expect(secretForPath("/")).toBeNull();
+    expect(secretForPath("/status")).toBeNull();
     expect(secretForPath("/other")).toBeNull();
   });
 

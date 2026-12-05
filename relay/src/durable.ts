@@ -64,6 +64,9 @@ export class PhoneSession extends DurableObject<Env> {
       return this.acceptPhone();
     }
     const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname === "/session-status") {
+      return this.sessionStatus();
+    }
     if (request.method === "POST" && url.pathname === "/mcp") {
       return this.handleMcp(await request.text());
     }
@@ -270,6 +273,22 @@ export class PhoneSession extends DurableObject<Env> {
       ws.send(encodeRpc(id, body));
     }
     console.log(JSON.stringify({ event: "flushed", count: rows.length }));
+  }
+
+  /** Public facts only: no queue bodies, no ciphertext, no tokens. */
+  private sessionStatus(): Response {
+    const meta = this.ctx.storage.sql
+      .exec("SELECT byte_length, uploaded_at FROM snapshot_meta WHERE id = 1")
+      .toArray();
+    const row = meta[0];
+    const snapshot = row == null
+      ? null
+      : { bytes: Number(row.byte_length), uploadedAt: String(row.uploaded_at) };
+    return Response.json({
+      phoneConnected: this.phoneSocket() != null,
+      queuedWrites: this.queueCount(),
+      snapshot,
+    });
   }
 
   private queueCount(): number {

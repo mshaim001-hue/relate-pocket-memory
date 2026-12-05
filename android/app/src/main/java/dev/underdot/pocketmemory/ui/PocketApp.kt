@@ -5,7 +5,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -30,6 +32,8 @@ private val tabs = listOf(
     Tab("search", "Search", Icons.Filled.Search),
     Tab("edit", "Edit", Icons.Filled.Edit),
     Tab("approvals", "Approvals", Icons.Filled.CheckCircle),
+    Tab("rules", "Rules", Icons.Filled.Info),
+    Tab("settings", "Settings", Icons.Filled.Settings),
 )
 
 @Composable
@@ -72,6 +76,8 @@ fun PocketApp(model: PocketViewModel = viewModel()) {
             composable("search") { SearchScreen(state, model) }
             composable("edit") { EditScreen(state, model) }
             composable("approvals") { ApprovalsScreen(state, model) }
+            composable("rules") { RulesScreen(state, model) }
+            composable("settings") { SettingsScreen(state, model) }
         }
     }
 }

@@ -15,6 +15,23 @@ enum class ProposalStatus {
     PENDING,
     APPROVED,
     REJECTED,
+    AUTO_APPROVED,
+    ;
+
+    /** Wire value stored on the Change node and shown in the UI. */
+    fun wire(): String = when (this) {
+        AUTO_APPROVED -> "auto-approved"
+        else -> name.lowercase()
+    }
+
+    companion object {
+        fun parse(raw: String): ProposalStatus = when (raw.trim().lowercase()) {
+            "approved" -> APPROVED
+            "rejected" -> REJECTED
+            "auto-approved", "auto_approved" -> AUTO_APPROVED
+            else -> PENDING
+        }
+    }
 }
 
 data class GraphNode(
@@ -43,6 +60,19 @@ data class WriteProposal(
     val proposedAt: String,
     val decidedAt: String? = null,
     val error: String? = null,
+    val shape: String = "",
+    val canRemember: Boolean = false,
+    val ruleId: String? = null,
+)
+
+data class ApprovalRule(
+    val id: String,
+    val agent: String,
+    val shape: String,
+    val createdAt: String,
+    val changeId: String,
+    val autoApproved: Int,
+    val revoked: Boolean,
 )
 
 data class SchemaInfo(
@@ -61,6 +91,7 @@ data class StoreSnapshot(
     val nodes: List<GraphNode>,
     val relationships: List<GraphRelationship>,
     val proposals: List<WriteProposal>,
+    val rules: List<ApprovalRule> = emptyList(),
 )
 
 /**
@@ -90,10 +121,22 @@ interface GraphStore {
      */
     fun readCypher(statement: String): CypherResult
 
-    /** Record a write proposal. Must not execute [statement]. */
+    /**
+     * Record a write. Does not execute [statement] unless an active rule
+     * matches the agent and the write shape, in which case the statement is
+     * applied and logged as an auto-approved Change.
+     */
     fun proposeWrite(statement: String, reason: String, agent: String): WriteProposal
 
+    /** Run this one write. Does not save a rule. */
     fun approve(id: String): WriteProposal
 
+    /** Run this write and save a rule for the same agent and shape. */
+    fun allowSimilar(id: String): WriteProposal
+
     fun reject(id: String): WriteProposal
+
+    fun rules(): List<ApprovalRule> = snapshot().rules
+
+    fun revokeRule(id: String): ApprovalRule
 }

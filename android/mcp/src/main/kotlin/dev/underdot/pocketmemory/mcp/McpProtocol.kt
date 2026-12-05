@@ -2,6 +2,8 @@ package dev.underdot.pocketmemory.mcp
 
 import dev.underdot.pocketmemory.data.CypherResult
 import dev.underdot.pocketmemory.data.GraphStore
+import dev.underdot.pocketmemory.data.ProposalStatus
+import dev.underdot.pocketmemory.data.Provenance
 import dev.underdot.pocketmemory.data.StatementKind
 import dev.underdot.pocketmemory.data.WriteProposal
 import kotlinx.serialization.json.Json
@@ -169,18 +171,21 @@ class McpProtocol(private val store: GraphStore) {
         if (kind == StatementKind.READ) {
             return toolError("refused: statement is a read. Use read_cypher.")
         }
-        val before = store.snapshot().nodes.size
+        val before = contentIds()
         val proposal = store.proposeWrite(
             statement = statement,
             reason = arguments.string("reason").orEmpty(),
             agent = arguments.string("agent") ?: "agent",
         )
-        val after = store.snapshot().nodes.size
-        if (after != before) {
+        val after = contentIds()
+        if (proposal.status == ProposalStatus.PENDING && after != before) {
             return toolError("internal error: propose_write changed the graph")
         }
         return textResult(proposal.encode())
     }
+
+    private fun contentIds(): Set<String> =
+        store.snapshot().nodes.filter(Provenance::isContent).map { it.id }.toSet()
 
     private fun tool(name: String, description: String, input: JsonObject): JsonObject = buildJsonObject {
         put("name", JsonPrimitive(name))
@@ -251,11 +256,14 @@ class McpProtocol(private val store: GraphStore) {
     }.toString()
 
     private fun WriteProposal.encode(): String = buildJsonObject {
+        val applied = (status == ProposalStatus.APPROVED || status == ProposalStatus.AUTO_APPROVED) && error == null
         put("id", JsonPrimitive(id))
-        put("status", JsonPrimitive(status.name.lowercase()))
+        put("status", JsonPrimitive(status.wire()))
         put("statement", JsonPrimitive(statement))
         put("reason", JsonPrimitive(reason))
         put("agent", JsonPrimitive(agent))
-        put("applied", JsonPrimitive(false))
+        put("shape", JsonPrimitive(shape))
+        put("applied", JsonPrimitive(applied))
+        if (ruleId != null) put("ruleId", JsonPrimitive(ruleId))
     }.toString()
 }

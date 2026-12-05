@@ -10,8 +10,9 @@ import java.time.Instant
 
 /**
  * Relate-backed store. The file at [path] is the single `.rl` master copy.
- * Agent statements are not executed here; [approve] is the only path that
- * runs a proposed write, and it runs it inside a transaction.
+ * A proposed write runs only from [approve], [allowSimilar], or a matching
+ * Rule. Each of those runs inside a transaction. Change and Rule nodes stay
+ * in the graph.
  */
 class RelateGraphStore(
     private val database: Database,
@@ -19,8 +20,6 @@ class RelateGraphStore(
 ) : GraphStore {
     private val connection = database.connect()
     private val lock = Any()
-    private val proposals = linkedMapOf<String, WriteProposal>()
-    private var nextId = 1
     private var lastError: String? = null
     private val ticks = MutableSharedFlow<Unit>(extraBufferCapacity = 64)
     override val updates: SharedFlow<Unit> = ticks.asSharedFlow()
@@ -31,12 +30,15 @@ class RelateGraphStore(
             append(path)
             lastError?.let { append(". Last error: ").append(it) }
         }
+        val nodeList = nodes(null)
+        val relList = allRelationships()
         return StoreSnapshot(
             backend = "relate",
             backendDetail = detail,
-            nodes = nodes(null),
-            relationships = allRelationships(),
-            proposals = synchronized(lock) { proposals.values.toList().sortedByDescending { it.proposedAt } },
+            nodes = nodeList,
+            relationships = relList,
+            proposals = Provenance.proposalsFrom(nodeList, relList),
+            rules = Provenance.rulesFrom(nodeList, relList),
         )
     }
 
@@ -126,57 +128,261 @@ class RelateGraphStore(
 
     override fun proposeWrite(statement: String, reason: String, agent: String): WriteProposal =
         synchronized(lock) {
-            val proposal = WriteProposal(
-                id = "c${nextId++}",
+            val shape = shapeOf(statement)
+            val canonical = shape.canonical()
+            val now = Instant.now().toString()
+            val ruleId = if (shape.canRemember) matchingRule(agent, canonical) else null
+            if (ruleId != null) {
+                val created = applyAndRecord(statement) {
+                    val rows = exec(
+                        """
+                        CREATE (c:Change {
+                          name: 'Change',
+                          statement: ${'$'}statement,
+                          shape: ${'$'}shape,
+                          agent: ${'$'}agent,
+                          reason: ${'$'}reason,
+                          status: 'auto-approved',
+                          createdAt: ${'$'}createdAt,
+                          decidedAt: ${'$'}createdAt,
+                          canRemember: 'true',
+                          ruleId: ${'$'}ruleId
+                        })
+                        WITH c
+                        MATCH (r) WHERE elementId(r) = ${'$'}ruleId
+                        CREATE (c)-[:APPROVED_BY]->(r)
+                        RETURN elementId(c) AS id
+                        """.trimIndent(),
+                        mapOf(
+                            "statement" to statement,
+                            "shape" to canonical,
+                            "agent" to agent,
+                            "reason" to reason,
+                            "createdAt" to now,
+                            "ruleId" to ruleId,
+                        ),
+                    )
+                    rows.firstOrNull()?.get("id")?.toString().orEmpty()
+                }
+                if (created != null) {
+                    tick()
+                    return snapshot().proposals.first { it.id == created }
+                }
+                val failure = lastError
+                val pending = insertChange(
+                    statement = statement,
+                    shape = canonical,
+                    agent = agent,
+                    reason = reason,
+                    status = ProposalStatus.PENDING.wire(),
+                    canRemember = shape.canRemember,
+                    createdAt = now,
+                    error = failure,
+                )
+                lastError = null
+                tick()
+                return pending
+            }
+            val pending = insertChange(
                 statement = statement,
-                reason = reason,
+                shape = canonical,
                 agent = agent,
-                status = ProposalStatus.PENDING,
-                proposedAt = Instant.now().toString(),
+                reason = reason,
+                status = ProposalStatus.PENDING.wire(),
+                canRemember = shape.canRemember,
+                createdAt = now,
+                error = null,
             )
-            proposals[proposal.id] = proposal
             tick()
-            proposal
+            pending
         }
 
-    override fun approve(id: String): WriteProposal = synchronized(lock) {
-        val current = proposals[id] ?: throw IllegalArgumentException("unknown proposal $id")
+    override fun approve(id: String): WriteProposal = decide(id, remember = false)
+
+    override fun allowSimilar(id: String): WriteProposal = decide(id, remember = true)
+
+    override fun reject(id: String): WriteProposal = synchronized(lock) {
+        val current = requirePending(id)
+        exec(
+            """
+            MATCH (c) WHERE elementId(c) = ${'$'}id AND c.status = 'pending'
+            SET c.status = 'rejected', c.decidedAt = ${'$'}now, c.error = ''
+            RETURN elementId(c) AS id
+            """.trimIndent(),
+            mapOf("id" to id, "now" to Instant.now().toString()),
+        )
+        tick()
+        snapshot().proposals.first { it.id == current.id }
+    }
+
+    override fun revokeRule(id: String): ApprovalRule = synchronized(lock) {
+        val rows = exec(
+            """
+            MATCH (r:Rule) WHERE elementId(r) = ${'$'}id
+            SET r.revokedAt = ${'$'}now
+            RETURN elementId(r) AS id
+            """.trimIndent(),
+            mapOf("id" to id, "now" to Instant.now().toString()),
+        )
+        if (rows.isEmpty()) throw IllegalArgumentException("unknown rule $id")
+        tick()
+        snapshot().rules.first { it.id == id }
+    }
+
+    private fun decide(id: String, remember: Boolean): WriteProposal = synchronized(lock) {
+        val current = requirePending(id)
+        val shape = shapeOf(current.statement)
+        if (remember && !shape.canRemember) {
+            throw IllegalArgumentException("this write cannot be remembered")
+        }
+        val now = Instant.now().toString()
+        val created = applyAndRecord(current.statement) {
+            exec(
+                """
+                MATCH (c) WHERE elementId(c) = ${'$'}id AND c.status = 'pending'
+                SET c.status = 'approved', c.decidedAt = ${'$'}now, c.error = ''
+                RETURN elementId(c) AS id
+                """.trimIndent(),
+                mapOf("id" to id, "now" to now),
+            )
+            if (remember) {
+                exec(
+                    """
+                    MATCH (c) WHERE elementId(c) = ${'$'}id
+                    CREATE (r:Rule {name: 'Rule', agent: ${'$'}agent, shape: ${'$'}shape, createdAt: ${'$'}now})
+                    CREATE (r)-[:CREATED_FROM]->(c)
+                    RETURN elementId(r) AS id
+                    """.trimIndent(),
+                    mapOf("id" to id, "agent" to current.agent, "shape" to shape.canonical(), "now" to now),
+                )
+            }
+            id
+        }
+        if (created == null) {
+            val message = lastError ?: "write failed"
+            runCatching {
+                exec(
+                    "MATCH (c) WHERE elementId(c) = \$id SET c.error = \$error RETURN elementId(c) AS id",
+                    mapOf("id" to id, "error" to message),
+                )
+            }
+            tick()
+            return snapshot().proposals.first { it.id == id }
+        }
+        tick()
+        snapshot().proposals.first { it.id == id }
+    }
+
+    private fun shapeOf(statement: String): WriteShape {
+        val kind = classify(statement)
+        return approvalShape(statement, kind)
+            ?: throw IllegalArgumentException("refused: statement is a read")
+    }
+
+    private fun matchingRule(agent: String, shape: String): String? {
+        val rows = exec(
+            """
+            MATCH (r:Rule {agent: ${'$'}agent, shape: ${'$'}shape})
+            WHERE r.revokedAt IS NULL
+            RETURN elementId(r) AS id
+            LIMIT 1
+            """.trimIndent(),
+            mapOf("agent" to agent, "shape" to shape),
+        )
+        return rows.firstOrNull()?.get("id")?.let { render(it) }?.takeIf { it.isNotBlank() }
+    }
+
+    private fun requirePending(id: String): WriteProposal {
+        val current = snapshot().proposals.find { it.id == id }
+            ?: throw IllegalArgumentException("unknown proposal $id")
         require(current.status == ProposalStatus.PENDING) { "proposal $id is ${current.status}" }
-        try {
+        return current
+    }
+
+    /**
+     * Runs [statement] and [record] in one transaction.
+     * @return the id from [record], or null when the transaction rolled back.
+     */
+    private fun applyAndRecord(statement: String, record: () -> String): String? {
+        return try {
             connection.begin()
             try {
-                connection.query(current.statement)
+                connection.query(statement)
+                val id = record()
+                if (id.isBlank()) throw IllegalStateException("change was not stored")
                 connection.commit()
+                lastError = null
+                id
             } catch (t: Throwable) {
                 runCatching { connection.rollback() }
                 throw t
             }
-            val updated = current.copy(status = ProposalStatus.APPROVED, decidedAt = Instant.now().toString())
-            proposals[id] = updated
-            lastError = null
-            tick()
-            updated
         } catch (t: Throwable) {
-            val updated = current.copy(error = t.message ?: t.javaClass.simpleName)
-            proposals[id] = updated
-            lastError = updated.error
-            tick()
-            updated
+            lastError = t.message ?: t.javaClass.simpleName
+            null
         }
     }
 
-    override fun reject(id: String): WriteProposal = synchronized(lock) {
-        val current = proposals[id] ?: throw IllegalArgumentException("unknown proposal $id")
-        require(current.status == ProposalStatus.PENDING) { "proposal $id is ${current.status}" }
-        val updated = current.copy(status = ProposalStatus.REJECTED, decidedAt = Instant.now().toString())
-        proposals[id] = updated
-        tick()
-        updated
+    private fun insertChange(
+        statement: String,
+        shape: String,
+        agent: String,
+        reason: String,
+        status: String,
+        canRemember: Boolean,
+        createdAt: String,
+        error: String?,
+    ): WriteProposal {
+        val rows = exec(
+            """
+            CREATE (c:Change {
+              name: 'Change',
+              statement: ${'$'}statement,
+              shape: ${'$'}shape,
+              agent: ${'$'}agent,
+              reason: ${'$'}reason,
+              status: ${'$'}status,
+              createdAt: ${'$'}createdAt,
+              canRemember: ${'$'}canRemember,
+              error: ${'$'}error
+            })
+            RETURN elementId(c) AS id
+            """.trimIndent(),
+            mapOf(
+                "statement" to statement,
+                "shape" to shape,
+                "agent" to agent,
+                "reason" to reason,
+                "status" to status,
+                "createdAt" to createdAt,
+                "canRemember" to if (canRemember) "true" else "false",
+                "error" to error.orEmpty(),
+            ),
+        )
+        val id = rows.firstOrNull()?.get("id")?.let { render(it) }.orEmpty()
+        if (id.isBlank()) throw IllegalStateException("change was not stored")
+        return WriteProposal(
+            id = id,
+            statement = statement,
+            reason = reason,
+            agent = agent,
+            status = ProposalStatus.parse(status),
+            proposedAt = createdAt,
+            error = error?.takeIf { it.isNotBlank() },
+            shape = shape,
+            canRemember = canRemember,
+        )
+    }
+
+    private fun exec(cypher: String, params: Map<String, Any?>): List<Map<String, Any?>> {
+        val result = connection.query(cypher, params)
+        val columns = result.columns()
+        return result.rows().map { row -> columns.zip(row).toMap() }
     }
 
     private fun nodes(label: String?): List<GraphNode> {
         val cypher = if (label.isNullOrBlank()) {
-            "MATCH (n) RETURN elementId(n) AS id, labels(n) AS labels, properties(n) AS props LIMIT 200"
+            "MATCH (n) RETURN elementId(n) AS id, labels(n) AS labels, properties(n) AS props LIMIT 500"
         } else {
             "MATCH (n) WHERE \$label IN labels(n) RETURN elementId(n) AS id, labels(n) AS labels, properties(n) AS props LIMIT 200"
         }
@@ -188,7 +394,7 @@ class RelateGraphStore(
         """
         MATCH (a)-[r]->(b)
         RETURN elementId(r) AS id, type(r) AS type, elementId(a) AS fromId, elementId(b) AS toId
-        LIMIT 400
+        LIMIT 2000
         """.trimIndent(),
         emptyMap(),
     )

@@ -8,35 +8,39 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * In-memory graph used when `librelate_ffi.so` is not loaded.
- * Proposals are recorded and never executed, including after approval.
+ * Change and Rule nodes are stored here. Arbitrary Cypher is not executed:
+ * approving a proposal records the decision and leaves the content graph as it was.
  */
 class InMemoryGraphStore : GraphStore {
     private val lock = Any()
     private val nodes = linkedMapOf<String, GraphNode>()
     private val relationships = linkedMapOf<String, GraphRelationship>()
-    private val proposals = linkedMapOf<String, WriteProposal>()
     private val ids = AtomicLong(1)
     private val ticks = MutableSharedFlow<Unit>(extraBufferCapacity = 64)
     override val updates: SharedFlow<Unit> = ticks.asSharedFlow()
 
     init {
-        seed()
+        seedDemoIfEmpty(this)
     }
 
     override fun snapshot(): StoreSnapshot = synchronized(lock) {
+        val nodeList = nodes.values.toList()
+        val relList = relationships.values.toList()
         StoreSnapshot(
             backend = "stub",
             backendDetail = "In-memory graph. Relate is not loaded in this process, so Cypher is not executed.",
-            nodes = nodes.values.toList(),
-            relationships = relationships.values.toList(),
-            proposals = proposals.values.toList().sortedByDescending { it.proposedAt },
+            nodes = nodeList,
+            relationships = relList,
+            proposals = Provenance.proposalsFrom(nodeList, relList),
+            rules = Provenance.rulesFrom(nodeList, relList),
         )
     }
 
     override fun search(query: String): List<GraphNode> = synchronized(lock) {
         val needle = query.trim().lowercase()
-        if (needle.isEmpty()) return nodes.values.toList()
-        nodes.values.filter { node ->
+        val content = nodes.values.filter(Provenance::isContent)
+        if (needle.isEmpty()) return content.toList()
+        content.filter { node ->
             node.labels.any { it.lowercase().contains(needle) } ||
                 node.name.lowercase().contains(needle) ||
                 node.properties.values.any { it.lowercase().contains(needle) }
@@ -101,95 +105,170 @@ class InMemoryGraphStore : GraphStore {
 
     override fun proposeWrite(statement: String, reason: String, agent: String): WriteProposal =
         synchronized(lock) {
-            val proposal = WriteProposal(
-                id = "c${ids.getAndIncrement()}",
+            val shape = shapeOf(statement)
+            val canonical = shape.canonical()
+            val rule = if (shape.canRemember) {
+                activeRule(agent, canonical)
+            } else {
+                null
+            }
+            val now = Instant.now().toString()
+            if (rule != null) {
+                val change = insertChange(
+                    statement = statement,
+                    shape = canonical,
+                    agent = agent,
+                    reason = reason,
+                    status = ProposalStatus.AUTO_APPROVED,
+                    canRemember = true,
+                    createdAt = now,
+                    decidedAt = now,
+                    error = Provenance.STUB_NOTE,
+                    ruleId = rule.id,
+                )
+                link(change.id, Provenance.APPROVED_BY, rule.id)
+                touch()
+                return proposal(change.id)
+            }
+            val change = insertChange(
                 statement = statement,
-                reason = reason,
+                shape = canonical,
                 agent = agent,
+                reason = reason,
                 status = ProposalStatus.PENDING,
-                proposedAt = Instant.now().toString(),
+                canRemember = shape.canRemember,
+                createdAt = now,
             )
-            proposals[proposal.id] = proposal
             touch()
-            proposal
+            proposal(change.id)
         }
 
-    override fun approve(id: String): WriteProposal = synchronized(lock) {
-        val current = proposals[id] ?: throw IllegalArgumentException("unknown proposal $id")
-        require(current.status == ProposalStatus.PENDING) { "proposal $id is ${current.status}" }
-        val updated = current.copy(
-            status = ProposalStatus.APPROVED,
-            decidedAt = Instant.now().toString(),
-            error = "Recorded only. The in-memory stub does not execute Cypher.",
-        )
-        proposals[id] = updated
-        touch()
-        updated
-    }
+    override fun approve(id: String): WriteProposal = decide(id, remember = false)
+
+    override fun allowSimilar(id: String): WriteProposal = decide(id, remember = true)
 
     override fun reject(id: String): WriteProposal = synchronized(lock) {
-        val current = proposals[id] ?: throw IllegalArgumentException("unknown proposal $id")
-        require(current.status == ProposalStatus.PENDING) { "proposal $id is ${current.status}" }
-        val updated = current.copy(
-            status = ProposalStatus.REJECTED,
-            decidedAt = Instant.now().toString(),
+        val current = requirePending(id)
+        val now = Instant.now().toString()
+        nodes[id] = current.copy(
+            properties = current.properties + mapOf(
+                "status" to ProposalStatus.REJECTED.wire(),
+                "decidedAt" to now,
+            ),
         )
-        proposals[id] = updated
         touch()
-        updated
+        proposal(id)
     }
+
+    override fun revokeRule(id: String): ApprovalRule = synchronized(lock) {
+        val node = nodes[id] ?: throw IllegalArgumentException("unknown rule $id")
+        require(Provenance.RULE in node.labels) { "unknown rule $id" }
+        nodes[id] = node.copy(properties = node.properties + mapOf("revokedAt" to Instant.now().toString()))
+        touch()
+        snapshot().rules.first { it.id == id }
+    }
+
+    private fun decide(id: String, remember: Boolean): WriteProposal = synchronized(lock) {
+        val current = requirePending(id)
+        val shape = shapeOf(current.properties["statement"].orEmpty())
+        if (remember && !shape.canRemember) {
+            throw IllegalArgumentException("this write cannot be remembered")
+        }
+        val now = Instant.now().toString()
+        nodes[id] = current.copy(
+            properties = current.properties + mapOf(
+                "status" to ProposalStatus.APPROVED.wire(),
+                "decidedAt" to now,
+                "error" to Provenance.STUB_NOTE,
+            ),
+        )
+        if (remember) {
+            val rule = insertRule(current.properties["agent"].orEmpty(), shape.canonical(), now)
+            link(rule.id, Provenance.CREATED_FROM, id)
+        }
+        touch()
+        proposal(id)
+    }
+
+    private fun shapeOf(statement: String): WriteShape {
+        val kind = classify(statement)
+        return approvalShape(statement, kind)
+            ?: throw IllegalArgumentException("refused: statement is a read")
+    }
+
+    private fun activeRule(agent: String, canonical: String): GraphNode? =
+        nodes.values.firstOrNull { node ->
+            Provenance.RULE in node.labels &&
+                node.properties["agent"] == agent &&
+                node.properties["shape"] == canonical &&
+                node.properties["revokedAt"].isNullOrBlank()
+        }
+
+    private fun requirePending(id: String): GraphNode {
+        val node = nodes[id] ?: throw IllegalArgumentException("unknown proposal $id")
+        require(Provenance.CHANGE in node.labels) { "unknown proposal $id" }
+        require(ProposalStatus.parse(node.properties["status"].orEmpty()) == ProposalStatus.PENDING) {
+            "proposal $id is ${node.properties["status"]}"
+        }
+        return node
+    }
+
+    private fun insertChange(
+        statement: String,
+        shape: String,
+        agent: String,
+        reason: String,
+        status: ProposalStatus,
+        canRemember: Boolean,
+        createdAt: String,
+        decidedAt: String? = null,
+        error: String? = null,
+        ruleId: String? = null,
+    ): GraphNode {
+        val id = "n${ids.getAndIncrement()}"
+        val properties = buildMap {
+            put("name", "Change")
+            put("statement", statement)
+            put("shape", shape)
+            put("agent", agent)
+            put("reason", reason)
+            put("status", status.wire())
+            put("createdAt", createdAt)
+            put("canRemember", if (canRemember) "true" else "false")
+            if (!decidedAt.isNullOrBlank()) put("decidedAt", decidedAt)
+            if (!error.isNullOrBlank()) put("error", error)
+            if (!ruleId.isNullOrBlank()) put("ruleId", ruleId)
+        }
+        val node = GraphNode(id, listOf(Provenance.CHANGE), properties)
+        nodes[id] = node
+        return node
+    }
+
+    private fun insertRule(agent: String, shape: String, createdAt: String): GraphNode {
+        val id = "n${ids.getAndIncrement()}"
+        val node = GraphNode(
+            id,
+            listOf(Provenance.RULE),
+            mapOf(
+                "name" to "Rule",
+                "agent" to agent,
+                "shape" to shape,
+                "createdAt" to createdAt,
+            ),
+        )
+        nodes[id] = node
+        return node
+    }
+
+    private fun link(fromId: String, type: String, toId: String) {
+        val id = "r${ids.getAndIncrement()}"
+        relationships[id] = GraphRelationship(id, type, fromId, toId)
+    }
+
+    private fun proposal(id: String): WriteProposal =
+        Provenance.proposalsFrom(nodes.values.toList(), relationships.values.toList()).first { it.id == id }
 
     private fun touch() {
         ticks.tryEmit(Unit)
-    }
-
-    private fun seed() {
-        fun node(label: String, name: String, extra: Map<String, String> = emptyMap()): String {
-            val id = "n${ids.getAndIncrement()}"
-            nodes[id] = GraphNode(id, listOf(label), mapOf("name" to name) + extra)
-            return id
-        }
-
-        fun link(type: String, from: String, to: String) {
-            val id = "r${ids.getAndIncrement()}"
-            relationships[id] = GraphRelationship(id, type, from, to)
-        }
-
-        val telegram = node("Platform", "Telegram", mapOf("status" to "active"))
-        val youtube = node("Platform", "YouTube", mapOf("status" to "active"))
-        val instagram = node("Platform", "Instagram", mapOf("status" to "disabled"))
-        val threads = node("Platform", "Threads", mapOf("status" to "checkpoint"))
-        val reddit = node("Platform", "Reddit", mapOf("status" to "banned"))
-
-        val en = node("Channel", "harnessfirst", mapOf("language" to "en", "subscribers" to "1"))
-        val ru = node("Channel", "harnessfirst_ru", mapOf("language" to "ru", "subscribers" to "4"))
-        val shorts = node("Channel", "YouTube Shorts", mapOf("language" to "ru", "subscribers" to "0"))
-
-        link("ON_PLATFORM", en, telegram)
-        link("ON_PLATFORM", ru, telegram)
-        link("ON_PLATFORM", shorts, youtube)
-
-        val gguf = node("Post", "GGUF Short", mapOf("views" to "1250", "format" to "short"))
-        val enShort = node("Post", "EN Short", mapOf("views" to "40", "format" to "short"))
-        val tgPost = node("Post", "Telegram note", mapOf("views" to "2", "format" to "text"))
-        link("PUBLISHED_ON", gguf, shorts)
-        link("PUBLISHED_ON", enShort, shorts)
-        link("PUBLISHED_ON", tgPost, en)
-
-        val hackathon = node("Hackathon", "Relate", mapOf("status" to "open"))
-        link("ABOUT", tgPost, hackathon)
-        link("PLANNED_ON", hackathon, instagram)
-        link("PLANNED_ON", hackathon, threads)
-        link("PLANNED_ON", hackathon, reddit)
-
-        val example = WriteProposal(
-            id = "c-example",
-            statement = "CREATE (:Topic {name: 'agents'})",
-            reason = "Example proposal. It is not applied until you approve it, and the stub never executes it.",
-            agent = "example-agent",
-            status = ProposalStatus.PENDING,
-            proposedAt = "2026-12-05T00:00:00Z",
-        )
-        proposals[example.id] = example
     }
 }

@@ -43,7 +43,13 @@ openssl rand -hex 32 | npx wrangler secret put PHONE_TOKEN
 openssl rand -hex 32 | npx wrangler secret put CLIENT_TOKEN
 ```
 
-Until both secrets exist, every request is rejected. The deploy prints the `*.workers.dev` URL. The phone connects to `wss://<that-host>/phone` with `PHONE_TOKEN`. MCP clients POST to `https://<that-host>/mcp` with `CLIENT_TOKEN`.
+Until both secrets exist, `/mcp`, `/phone`, and `/snapshot` are rejected. `GET /` and `GET /status` stay public. The deploy prints the `*.workers.dev` URL. The phone connects to `wss://<that-host>/phone` with `PHONE_TOKEN`. MCP clients POST to `https://<that-host>/mcp` with `CLIENT_TOKEN`.
+
+Before deploying, set `RELAY_COMMIT` in `wrangler.toml` to the output of `git rev-parse HEAD` if the public status page should show that commit. `RELAY_VERSION` is already set. Neither value is a secret.
+
+## Public status
+
+`GET /` is a small HTML page titled `Pocket Memory relay — built on Relate`. `GET /status` is the same report as JSON. Both are unauthenticated. They show that the relay is up, whether the phone socket is open, how many `propose_write` requests are queued, and whether an encrypted snapshot is stored, with its size and upload time. They do not show graph contents, queue bodies, or tokens. The snapshot line is ciphertext metadata only.
 
 For a local tunnel, copy `.dev.vars.example` to `.dev.vars`, fill the two values, and run `npx wrangler dev`. `.dev.vars` is gitignored.
 

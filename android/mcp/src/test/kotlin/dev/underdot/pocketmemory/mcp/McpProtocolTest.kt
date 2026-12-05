@@ -43,7 +43,7 @@ class McpProtocolTest {
     fun readCypherReturnsRowsAndRefusesWrites() {
         val store = InMemoryGraphStore()
         val protocol = McpProtocol(store)
-        val before = store.snapshot().nodes.size
+        val before = contentIds(store)
 
         val read = call(protocol, "read_cypher", """{"query":"MATCH (n) RETURN n"}""")
         assertFalse(read["isError"]!!.jsonPrimitive.boolean)
@@ -53,7 +53,7 @@ class McpProtocolTest {
         val refused = call(protocol, "read_cypher", """{"query":"CREATE (:Topic {name:'agents'})"}""")
         assertTrue(refused["isError"]!!.jsonPrimitive.boolean)
         assertTrue(refused["content"]!!.jsonArray.first().jsonObject["text"]!!.jsonPrimitive.content.contains("refused"))
-        assertEquals(before, store.snapshot().nodes.size)
+        assertEquals(before, contentIds(store))
         assertTrue(store.snapshot().nodes.none { it.properties["name"] == "agents" })
     }
 
@@ -61,7 +61,7 @@ class McpProtocolTest {
     fun proposeWriteDoesNotApplyUntilAndAfterApprovalOnTheStub() {
         val store = InMemoryGraphStore()
         val protocol = McpProtocol(store)
-        val before = store.snapshot().nodes.map { it.id }.toSet()
+        val before = contentIds(store)
 
         val proposed = call(
             protocol,
@@ -73,7 +73,7 @@ class McpProtocolTest {
         assertTrue(text.contains("\"applied\":false"))
         val id = json.parseToJsonElement(text).jsonObject["id"]!!.jsonPrimitive.content
 
-        assertEquals(before, store.snapshot().nodes.map { it.id }.toSet())
+        assertEquals(before, contentIds(store))
         assertTrue(store.snapshot().nodes.none { it.properties["name"] == "agents" })
         assertEquals(ProposalStatus.PENDING, store.snapshot().proposals.first { it.id == id }.status)
 
@@ -113,6 +113,12 @@ class McpProtocolTest {
             server.stop()
         }
     }
+
+    private fun contentIds(store: dev.underdot.pocketmemory.data.GraphStore): Set<String> =
+        store.snapshot().nodes
+            .filter { "Change" !in it.labels && "Rule" !in it.labels }
+            .map { it.id }
+            .toSet()
 
     private fun call(protocol: McpProtocol, name: String, arguments: String) =
         json.parseToJsonElement(

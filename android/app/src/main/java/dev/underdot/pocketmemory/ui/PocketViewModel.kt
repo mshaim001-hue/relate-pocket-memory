@@ -1,19 +1,27 @@
 package dev.underdot.pocketmemory.ui
 
 import android.app.Application
+import android.content.Intent
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.underdot.pocketmemory.PocketApplication
-import dev.underdot.pocketmemory.relay.DeviceSnapshotKey
-import dev.underdot.pocketmemory.relay.RelayClient
+import dev.underdot.pocketmemory.data.ApprovalRule
 import dev.underdot.pocketmemory.data.CypherResult
 import dev.underdot.pocketmemory.data.GraphNode
 import dev.underdot.pocketmemory.data.GraphRelationship
 import dev.underdot.pocketmemory.data.GraphStore
 import dev.underdot.pocketmemory.data.ProposalStatus
+import dev.underdot.pocketmemory.data.Provenance
 import dev.underdot.pocketmemory.data.StatementKind
 import dev.underdot.pocketmemory.data.WriteProposal
 import dev.underdot.pocketmemory.mcp.McpServer
+import dev.underdot.pocketmemory.relay.DeviceSnapshotKey
+import dev.underdot.pocketmemory.relay.RelayClient
+import dev.underdot.pocketmemory.relay.RelayCoordinator
+import dev.underdot.pocketmemory.relay.RelayPhase
+import dev.underdot.pocketmemory.relay.RelayService
+import dev.underdot.pocketmemory.relay.RelaySettingsStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,10 +44,14 @@ data class PocketUiState(
     val cypherText: String? = null,
     val mcpRunning: Boolean = false,
     val mcpPort: Int? = null,
-    val relayUrl: String = "",
+    val relayUrl: String = RelaySettingsStore.DEFAULT_URL,
     val relayToken: String = "",
     val relayConnected: Boolean = false,
+    val relayPhase: RelayPhase = RelayPhase.DISCONNECTED,
+    val relayDetail: String = "Not connected",
+    val rules: List<ApprovalRule> = emptyList(),
     val message: String? = null,
+    val notice: String? = null,
     val editLabel: String = "Post",
     val editName: String = "",
     val editKey: String = "",
@@ -52,17 +64,27 @@ data class PocketUiState(
 class PocketViewModel(app: Application) : AndroidViewModel(app) {
     private val store: GraphStore = (app as PocketApplication).store
     private val server = McpServer(store)
-    private val relay = RelayClient(store) { status ->
-        viewModelScope.launch {
-            _state.update { it.copy(message = status, relayConnected = status.startsWith("Relay connected")) }
-        }
-    }
+    private val settings = RelaySettingsStore(app)
+    private val seenAuto = mutableSetOf<String>()
     private val _state = MutableStateFlow(PocketUiState())
     val state: StateFlow<PocketUiState> = _state.asStateFlow()
 
     init {
+        val saved = settings.read()
+        _state.update { it.copy(relayUrl = saved.url, relayToken = saved.token) }
         viewModelScope.launch {
             store.updates.collect { reload() }
+        }
+        viewModelScope.launch {
+            RelayCoordinator.state.collect { link ->
+                _state.update {
+                    it.copy(
+                        relayPhase = link.phase,
+                        relayDetail = link.detail,
+                        relayConnected = link.phase == RelayPhase.CONNECTED,
+                    )
+                }
+            }
         }
         reload()
     }
@@ -82,7 +104,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     fun runSearch() {
         val query = _state.value.search
         viewModelScope.launch(Dispatchers.IO) {
-            val hits = runCatching { store.search(query) }.getOrElse { emptyList() }
+            val hits = runCatching { store.search(query) }.getOrElse { emptyList() }.filter(Provenance::isContent)
             _state.update { it.copy(hits = hits, message = null) }
         }
     }
@@ -210,9 +232,11 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun approve(id: String) = decide(id, approve = true)
+    fun approve(id: String) = decide(id, Decision.ALLOW)
 
-    fun reject(id: String) = decide(id, approve = false)
+    fun allowSimilar(id: String) = decide(id, Decision.ALWAYS)
+
+    fun reject(id: String) = decide(id, Decision.REJECT)
 
     fun setRelayUrl(value: String) {
         _state.update { it.copy(relayUrl = value) }
@@ -222,23 +246,48 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(relayToken = value) }
     }
 
-    fun toggleRelay() {
-        if (_state.value.relayConnected) {
-            relay.stop()
-            _state.update { it.copy(relayConnected = false, message = "Relay stopped.") }
-            return
+    fun saveRelay() {
+        val url = _state.value.relayUrl.trim().ifBlank { RelaySettingsStore.DEFAULT_URL }
+        val wrote = runCatching { settings.write(url, _state.value.relayToken, settings.read().wanted) }
+        _state.update {
+            it.copy(
+                relayUrl = url,
+                message = if (wrote.isSuccess) {
+                    "Saved the relay settings on this phone."
+                } else {
+                    "Could not store the token in encrypted preferences."
+                },
+            )
         }
-        val url = _state.value.relayUrl.trim()
+    }
+
+    fun connectRelay() {
+        val url = _state.value.relayUrl.trim().ifBlank { RelaySettingsStore.DEFAULT_URL }
         val token = _state.value.relayToken
-        if (url.isEmpty() || token.isEmpty()) {
-            _state.update { it.copy(message = "Relay URL and phone token are required.") }
+        if (token.isBlank()) {
+            _state.update { it.copy(message = "Phone token is required.") }
             return
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            val started = runCatching { relay.start(url, token) }
-            if (started.isFailure) {
-                _state.update { it.copy(message = started.exceptionOrNull()?.message) }
-            }
+        val wrote = runCatching { settings.write(url, token, wanted = true) }
+        if (wrote.isFailure) {
+            _state.update { it.copy(message = "Could not store the token in encrypted preferences.") }
+            return
+        }
+        _state.update { it.copy(relayUrl = url, relayPhase = RelayPhase.CONNECTING, relayDetail = "Connecting…") }
+        val app = getApplication<Application>()
+        ContextCompat.startForegroundService(
+            app,
+            Intent(app, RelayService::class.java).setAction(RelayService.ACTION_CONNECT),
+        )
+    }
+
+    fun disconnectRelay() {
+        val url = _state.value.relayUrl.trim().ifBlank { RelaySettingsStore.DEFAULT_URL }
+        runCatching { settings.write(url, _state.value.relayToken, wanted = false) }
+        val app = getApplication<Application>()
+        app.startService(Intent(app, RelayService::class.java).setAction(RelayService.ACTION_DISCONNECT))
+        _state.update {
+            it.copy(relayConnected = false, relayPhase = RelayPhase.DISCONNECTED, relayDetail = "Not connected")
         }
     }
 
@@ -252,7 +301,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             val uploaded = runCatching {
                 val file = File(getApplication<Application>().filesDir, "pocket.rl")
-                relay.uploadSnapshot(url, token, store, file, DeviceSnapshotKey.getOrCreate())
+                RelayClient(store).uploadSnapshot(url, token, store, file, DeviceSnapshotKey.getOrCreate())
             }
             _state.update {
                 it.copy(message = uploaded.fold(
@@ -290,19 +339,41 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(message = null) }
     }
 
+    fun clearNotice() {
+        _state.update { it.copy(notice = null) }
+    }
+
+    fun revokeRule(id: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching { store.revokeRule(id) }
+            _state.update {
+                it.copy(message = result.fold(
+                    onSuccess = { "Rule revoked. Similar writes will wait for you again." },
+                    onFailure = { err -> err.message },
+                ))
+            }
+            reload()
+        }
+    }
+
     override fun onCleared() {
-        relay.stop()
         server.stop()
     }
 
-    private fun decide(id: String, approve: Boolean) {
+    private fun decide(id: String, decision: Decision) {
         viewModelScope.launch(Dispatchers.IO) {
-            val result = runCatching { if (approve) store.approve(id) else store.reject(id) }
+            val result = runCatching {
+                when (decision) {
+                    Decision.ALLOW -> store.approve(id)
+                    Decision.ALWAYS -> store.allowSimilar(id)
+                    Decision.REJECT -> store.reject(id)
+                }
+            }
             _state.update {
                 it.copy(message = result.fold(
                     onSuccess = { proposal ->
                         val extra = proposal.error?.let { err -> " $err" }.orEmpty()
-                        "${proposal.status.name.lowercase()} ${proposal.id}.$extra"
+                        "${proposal.status.wire()} ${proposal.id}.$extra"
                     },
                     onFailure = { err -> err.message },
                 ))
@@ -313,16 +384,25 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun reload() {
         val snap = store.snapshot()
+        val content = snap.nodes.filter(Provenance::isContent)
         val label = _state.value.label
-        val nodes = if (label == null) snap.nodes else snap.nodes.filter { label in it.labels }
+        val nodes = if (label == null) content else content.filter { label in it.labels }
+        val freshAuto = snap.proposals.filter { proposal ->
+            proposal.status == ProposalStatus.AUTO_APPROVED && proposal.error == null && proposal.id !in seenAuto
+        }
+        seenAuto.addAll(snap.proposals.filter { it.status == ProposalStatus.AUTO_APPROVED }.map { it.id })
         _state.update {
             it.copy(
                 backend = snap.backend,
                 backendDetail = snap.backendDetail,
                 nodes = nodes,
-                relationships = snap.relationships,
+                relationships = snap.relationships.filter { rel ->
+                    content.any { it.id == rel.fromId } && content.any { it.id == rel.toId }
+                },
                 proposals = snap.proposals,
-                hits = if (it.search.isBlank()) nodes else it.hits,
+                rules = snap.rules,
+                hits = if (it.search.isBlank()) nodes else it.hits.filter(Provenance::isContent),
+                notice = if (freshAuto.isNotEmpty()) "Auto-approved a similar write." else it.notice,
             )
         }
     }
@@ -336,3 +416,5 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
 }
 
 fun PocketUiState.pendingCount(): Int = proposals.count { it.status == ProposalStatus.PENDING }
+
+private enum class Decision { ALLOW, ALWAYS, REJECT }

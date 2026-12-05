@@ -1,6 +1,7 @@
 package dev.underdot.pocketmemory.relay
 
 import dev.underdot.pocketmemory.data.GraphStore
+import dev.underdot.pocketmemory.data.ProposalStatus
 import dev.underdot.pocketmemory.mcp.McpProtocol
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -15,16 +16,23 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.SecretKey
 
+sealed interface RelayEvent {
+    data object Connecting : RelayEvent
+    data object Connected : RelayEvent
+    data class Disconnected(val detail: String) : RelayEvent
+    data class Quiet(val detail: String) : RelayEvent
+}
+
 /**
  * Dials the relay and answers each forwarded JSON-RPC call with [McpProtocol].
  * The phone token is sent as a bearer header and is not written to logs.
  */
 class RelayClient(
-    store: GraphStore,
+    private val store: GraphStore,
     private val client: OkHttpClient = OkHttpClient.Builder()
         .pingInterval(30, TimeUnit.SECONDS)
         .build(),
-    private val onStatus: (String) -> Unit,
+    private val onEvent: (RelayEvent) -> Unit = {},
 ) {
     private val session = RelaySession(McpProtocol(store))
     private val socket = AtomicReference<WebSocket?>(null)
@@ -35,6 +43,7 @@ class RelayClient(
     fun start(baseUrl: String, phoneToken: String) {
         stop()
         stopped.set(false)
+        onEvent(RelayEvent.Connecting)
         val request = Request.Builder()
             .url(phoneWebSocketUrl(baseUrl))
             .header("Authorization", "Bearer $phoneToken")
@@ -43,12 +52,19 @@ class RelayClient(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 socket.set(webSocket)
                 webSocket.send("""{"type":"hello"}""")
-                onStatus("Relay connected.")
+                onEvent(RelayEvent.Connected)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                val before = autoApprovedIds()
                 val reply = session.onMessage(text) ?: return
                 webSocket.send(reply)
+                val quiet = store.snapshot().proposals.any { proposal ->
+                    proposal.status == ProposalStatus.AUTO_APPROVED &&
+                        proposal.error == null &&
+                        proposal.id !in before
+                }
+                if (quiet) onEvent(RelayEvent.Quiet("Auto-approved a similar write."))
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -57,12 +73,12 @@ class RelayClient(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (!socket.compareAndSet(webSocket, null)) return
-                if (!stopped.get()) onStatus("Relay disconnected.")
+                if (!stopped.get()) onEvent(RelayEvent.Disconnected("Relay disconnected."))
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (!socket.compareAndSet(webSocket, null)) return
-                if (!stopped.get()) onStatus(t.message ?: "Relay connection failed.")
+                if (!stopped.get()) onEvent(RelayEvent.Disconnected(t.message ?: "Relay connection failed."))
             }
         })
         socket.set(created)
@@ -72,6 +88,12 @@ class RelayClient(
         stopped.set(true)
         socket.getAndSet(null)?.close(1000, "stopped")
     }
+
+    private fun autoApprovedIds(): Set<String> =
+        store.snapshot().proposals
+            .filter { it.status == ProposalStatus.AUTO_APPROVED && it.error == null }
+            .map { it.id }
+            .toSet()
 
     /**
      * Encrypts the Relate file when it exists, otherwise a JSON export of the

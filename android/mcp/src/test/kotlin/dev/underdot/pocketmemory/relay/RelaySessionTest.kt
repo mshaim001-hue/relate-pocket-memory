@@ -21,7 +21,7 @@ class RelaySessionTest {
     fun rpcFrameUsesTheMcpHandlerAndDoesNotApplyAWrite() {
         val store = InMemoryGraphStore()
         val session = RelaySession(McpProtocol(store))
-        val before = store.snapshot().nodes.size
+        val before = store.snapshot().nodes.count { "Change" !in it.labels && "Rule" !in it.labels }
         val reply = session.onMessage(
             """{"type":"rpc","id":"frame-1","body":"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"propose_write\",\"arguments\":{\"statement\":\"CREATE (:Topic {name:'agents'})\"}}}"}""",
         )
@@ -30,7 +30,7 @@ class RelaySessionTest {
         assertEquals("frame-1", frame["id"]!!.jsonPrimitive.content)
         val body = json.parseToJsonElement(frame["body"]!!.jsonPrimitive.content).jsonObject
         assertFalse(body["result"]!!.jsonObject["isError"]!!.jsonPrimitive.content.toBoolean())
-        assertEquals(before, store.snapshot().nodes.size)
+        assertEquals(before, store.snapshot().nodes.count { "Change" !in it.labels && "Rule" !in it.labels })
         assertEquals(ProposalStatus.PENDING, store.snapshot().proposals.last().status)
     }
 

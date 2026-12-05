@@ -10,6 +10,12 @@ account_id = "REPLACE_WITH_ACCOUNT_ID"
 [secrets]
 required = ["PHONE_TOKEN", "CLIENT_TOKEN"]
 
+# Shown on the public status page. Set RELAY_COMMIT to `git rev-parse HEAD`
+# before deploy so judges see the commit that is running. It is not a secret.
+[vars]
+RELAY_VERSION = "0.2.0"
+RELAY_COMMIT = "unstamped"
+
 [observability]
 enabled = true
 
