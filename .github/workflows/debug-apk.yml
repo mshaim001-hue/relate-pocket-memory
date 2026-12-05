@@ -1,4 +1,4 @@
-name: Debug APK
+name: CI
 
 on:
   push:
@@ -87,3 +87,28 @@ jobs:
           name: pocket-memory-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+  relay:
+    name: relay typecheck and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: relay/package-lock.json
+
+      - name: Install
+        working-directory: relay
+        run: npm ci
+
+      - name: Typecheck
+        working-directory: relay
+        run: npm run typecheck
+
+      - name: Test
+        working-directory: relay
+        run: npm test

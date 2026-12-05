@@ -1,0 +1,30 @@
+# Pocket Memory relay. Account-specific values are placeholders.
+# Set account_id to the Cloudflare account that should own the Worker, or delete
+# the line and let `wrangler deploy` use the account from `wrangler login`.
+name = "pocket-memory-relay"
+main = "src/index.ts"
+compatibility_date = "2026-12-05"
+account_id = "REPLACE_WITH_ACCOUNT_ID"
+
+# Names only. Values are set with `wrangler secret put` and are not in this file.
+[secrets]
+required = ["PHONE_TOKEN", "CLIENT_TOKEN"]
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[[durable_objects.bindings]]
+name = "PHONE_SESSION"
+class_name = "PhoneSession"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PhoneSession"]
+
+[[r2_buckets]]
+binding = "SNAPSHOTS"
+bucket_name = "pocket-memory-snapshots"
+preview_bucket_name = "pocket-memory-snapshots"

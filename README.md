@@ -30,7 +30,8 @@ Not verified here:
 
 - Loading `librelate_ffi.so` on an emulator or a phone, and running Cypher against `pocket.rl`.
 - The judge command. `make demo` prints a placeholder and exits. It does not start Relate or a web viewer yet.
-- Agent tokens, the change-journal nodes `(:Change)`, LAN discovery, and the cloud relay.
+- Agent tokens, the change-journal nodes `(:Change)`, and LAN discovery.
+- A phone or emulator actually dialing the relay. The Worker and the Android client are implemented. Offline `get_schema` and `read_cypher` return `phone offline` because the R2 snapshot is AES-GCM ciphertext and the Worker has no key. See `relay/README.md`.
 
 The debug APK workflow builds the native library and uploads the APK. That checks the compile and the 16 KB alignment. It does not boot Android.
 
@@ -61,6 +62,7 @@ make demo
 | `android/relate-client` | Upstream Java client, compiled into the app, plus JNA |
 | `scripts/build-relate-android.sh` | Pinned Relate checkout, `librelate_ffi.so`, Java sources |
 | `docs/PLAN.md` | Project plan |
+| `relay/` | Cloudflare Worker and Durable Object. The phone dials out; MCP clients use `POST /mcp`. Deploy steps are in `relay/README.md` |
 
 The MCP server binds to `0.0.0.0:8765` only after you tap **Start MCP**. This scaffold has no agent token. Do not expose that port on a network you do not trust. The approval screen is the write gate.
 

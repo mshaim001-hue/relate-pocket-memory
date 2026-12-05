@@ -1,0 +1,4 @@
+# Copy to .dev.vars for `wrangler dev`. Do not commit .dev.vars.
+# Generate each value with: openssl rand -hex 32
+PHONE_TOKEN=
+CLIENT_TOKEN=

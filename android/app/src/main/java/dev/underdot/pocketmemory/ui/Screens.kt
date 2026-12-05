@@ -23,6 +23,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.underdot.pocketmemory.data.GraphNode
 import dev.underdot.pocketmemory.data.GraphRelationship
@@ -219,8 +220,34 @@ fun ApprovalsScreen(state: PocketUiState, model: PocketViewModel) {
                 Text("POST /mcp  port ${state.mcpPort}", modifier = Modifier.padding(top = 12.dp))
             }
         }
+        OutlinedTextField(
+            value = state.relayUrl,
+            onValueChange = model::setRelayUrl,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Relay URL") },
+            placeholder = { Text("https://pocket-memory-relay.example.workers.dev") },
+            singleLine = true,
+        )
+        OutlinedTextField(
+            value = state.relayToken,
+            onValueChange = model::setRelayToken,
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            label = { Text("Phone token") },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+        )
+        Row(Modifier.padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = model::toggleRelay) {
+                Text(if (state.relayConnected) "Disconnect relay" else "Connect relay")
+            }
+            OutlinedButton(onClick = model::uploadSnapshot) { Text("Upload snapshot") }
+        }
+        Text(
+            "The snapshot is AES-GCM ciphertext. The relay stores it and cannot decrypt it.",
+            style = MaterialTheme.typography.bodySmall,
+        )
         Message(state, model)
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(state.proposals, key = { it.id }) { proposal ->
                 ProposalCard(proposal, onApprove = { model.approve(proposal.id) }, onReject = { model.reject(proposal.id) })
             }

@@ -1,0 +1,100 @@
+package dev.underdot.pocketmemory.relay
+
+import dev.underdot.pocketmemory.data.GraphStore
+import dev.underdot.pocketmemory.mcp.McpProtocol
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import java.io.File
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import javax.crypto.SecretKey
+
+/**
+ * Dials the relay and answers each forwarded JSON-RPC call with [McpProtocol].
+ * The phone token is sent as a bearer header and is not written to logs.
+ */
+class RelayClient(
+    store: GraphStore,
+    private val client: OkHttpClient = OkHttpClient.Builder()
+        .pingInterval(30, TimeUnit.SECONDS)
+        .build(),
+    private val onStatus: (String) -> Unit,
+) {
+    private val session = RelaySession(McpProtocol(store))
+    private val socket = AtomicReference<WebSocket?>(null)
+    private val stopped = AtomicBoolean(true)
+
+    val isConnected: Boolean get() = socket.get() != null && !stopped.get()
+
+    fun start(baseUrl: String, phoneToken: String) {
+        stop()
+        stopped.set(false)
+        val request = Request.Builder()
+            .url(phoneWebSocketUrl(baseUrl))
+            .header("Authorization", "Bearer $phoneToken")
+            .build()
+        val created = client.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                socket.set(webSocket)
+                webSocket.send("""{"type":"hello"}""")
+                onStatus("Relay connected.")
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val reply = session.onMessage(text) ?: return
+                webSocket.send(reply)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!socket.compareAndSet(webSocket, null)) return
+                if (!stopped.get()) onStatus("Relay disconnected.")
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!socket.compareAndSet(webSocket, null)) return
+                if (!stopped.get()) onStatus(t.message ?: "Relay connection failed.")
+            }
+        })
+        socket.set(created)
+    }
+
+    fun stop() {
+        stopped.set(true)
+        socket.getAndSet(null)?.close(1000, "stopped")
+    }
+
+    /**
+     * Encrypts the Relate file when it exists, otherwise a JSON export of the
+     * in-memory graph, and uploads the ciphertext.
+     */
+    fun uploadSnapshot(baseUrl: String, phoneToken: String, store: GraphStore, rlFile: File?, key: SecretKey): Int {
+        val plaintext = if (rlFile != null && rlFile.isFile && rlFile.length() > 0L) {
+            rlFile.readBytes()
+        } else {
+            dev.underdot.pocketmemory.relay.exportPlaintext(store)
+        }
+        val encrypted = SnapshotCipher.encrypt(plaintext, key)
+        val request = Request.Builder()
+            .url(snapshotUrl(baseUrl))
+            .header("Authorization", "Bearer $phoneToken")
+            .header("X-Snapshot-Format", SnapshotCipher.FORMAT)
+            .put(encrypted.toRequestBody("application/octet-stream".toMediaType()))
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                error("Snapshot upload failed (${response.code}).")
+            }
+            return response.code
+        }
+    }
+}

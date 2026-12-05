@@ -1,4 +1,4 @@
-.PHONY: demo stage-java apk test
+.PHONY: demo stage-java apk test relay-test
 
 # Judge path placeholder. A later phase starts `relate serve --mcp` against
 # data/demo.rl and opens a static viewer. This target is intentionally a
@@ -14,6 +14,9 @@ stage-java:
 
 test:
 	cd android && ./gradlew :mcp:test
+
+relay-test:
+	cd relay && npm test && npm run typecheck
 
 apk:
 	bash scripts/build-relate-android.sh

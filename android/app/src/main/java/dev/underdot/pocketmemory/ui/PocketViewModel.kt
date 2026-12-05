@@ -4,6 +4,8 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.underdot.pocketmemory.PocketApplication
+import dev.underdot.pocketmemory.relay.DeviceSnapshotKey
+import dev.underdot.pocketmemory.relay.RelayClient
 import dev.underdot.pocketmemory.data.CypherResult
 import dev.underdot.pocketmemory.data.GraphNode
 import dev.underdot.pocketmemory.data.GraphRelationship
@@ -18,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 
 data class PocketUiState(
     val backend: String = "",
@@ -33,6 +36,9 @@ data class PocketUiState(
     val cypherText: String? = null,
     val mcpRunning: Boolean = false,
     val mcpPort: Int? = null,
+    val relayUrl: String = "",
+    val relayToken: String = "",
+    val relayConnected: Boolean = false,
     val message: String? = null,
     val editLabel: String = "Post",
     val editName: String = "",
@@ -46,6 +52,11 @@ data class PocketUiState(
 class PocketViewModel(app: Application) : AndroidViewModel(app) {
     private val store: GraphStore = (app as PocketApplication).store
     private val server = McpServer(store)
+    private val relay = RelayClient(store) { status ->
+        viewModelScope.launch {
+            _state.update { it.copy(message = status, relayConnected = status.startsWith("Relay connected")) }
+        }
+    }
     private val _state = MutableStateFlow(PocketUiState())
     val state: StateFlow<PocketUiState> = _state.asStateFlow()
 
@@ -203,6 +214,55 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
 
     fun reject(id: String) = decide(id, approve = false)
 
+    fun setRelayUrl(value: String) {
+        _state.update { it.copy(relayUrl = value) }
+    }
+
+    fun setRelayToken(value: String) {
+        _state.update { it.copy(relayToken = value) }
+    }
+
+    fun toggleRelay() {
+        if (_state.value.relayConnected) {
+            relay.stop()
+            _state.update { it.copy(relayConnected = false, message = "Relay stopped.") }
+            return
+        }
+        val url = _state.value.relayUrl.trim()
+        val token = _state.value.relayToken
+        if (url.isEmpty() || token.isEmpty()) {
+            _state.update { it.copy(message = "Relay URL and phone token are required.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val started = runCatching { relay.start(url, token) }
+            if (started.isFailure) {
+                _state.update { it.copy(message = started.exceptionOrNull()?.message) }
+            }
+        }
+    }
+
+    fun uploadSnapshot() {
+        val url = _state.value.relayUrl.trim()
+        val token = _state.value.relayToken
+        if (url.isEmpty() || token.isEmpty()) {
+            _state.update { it.copy(message = "Relay URL and phone token are required.") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val uploaded = runCatching {
+                val file = File(getApplication<Application>().filesDir, "pocket.rl")
+                relay.uploadSnapshot(url, token, store, file, DeviceSnapshotKey.getOrCreate())
+            }
+            _state.update {
+                it.copy(message = uploaded.fold(
+                    onSuccess = { code -> "Encrypted snapshot uploaded ($code). The relay cannot read it." },
+                    onFailure = { err -> err.message },
+                ))
+            }
+        }
+    }
+
     fun toggleMcp() {
         viewModelScope.launch(Dispatchers.IO) {
             if (server.isRunning) {
@@ -231,6 +291,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        relay.stop()
         server.stop()
     }
 

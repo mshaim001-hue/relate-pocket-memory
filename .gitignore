@@ -18,6 +18,12 @@ android/local.properties
 android/app/src/main/jniLibs/
 android/relate-client/src/main/java/
 
+# Relay
+relay/node_modules/
+relay/.wrangler/
+relay/.dev.vars
+relay/worker-configuration.d.ts
+
 # Editors and OS
 .idea/
 *.iml
