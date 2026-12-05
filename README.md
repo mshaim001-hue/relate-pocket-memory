@@ -1,1 +1,69 @@
-# relate-pocket-memory
+# Pocket Memory — built on Relate
+
+Pocket Memory is an Android app that keeps a personal knowledge graph on the phone. Relationships are the model, not a side store: platforms, channels, posts, and the links between them are nodes and edges in [Relate](https://github.com/relatedb/relate). You can browse that graph, search it, edit it by hand, and let an MCP agent read it. An agent cannot change it until you approve the write on the phone.
+
+This repository is the phase-1 scaffold for the Relate hackathon. The screens and the write gate run on an in-memory graph when the native library is not loaded. When `librelate_ffi.so` is packaged, the same screens talk to Relate through its Java client.
+
+## How it uses Relate
+
+Relate runs embedded, in **single-file** mode (`pocket.rl` in the app's private files directory).
+
+One file is the whole store: copy it and you have moved the memory to another assistant, and a backup is that same file. A judge can open a copy with the Relate CLI without a phone. The app does not treat Relate as a blob of JSON behind a repository interface. Labels and relationships are the questions the product asks (which platform a post was published on, which account is closed, which write an agent proposed).
+
+The Java client is `ai.relatedb:relate` from `clients/java` at commit `787c69e99e4f323b7abe79de79ccd066aa63cd54` (the 1.5.1 client sources; Android FFI is the upstream `scripts/build-android.sh` from that commit, ADR-0750). There is no published Android AAR, so this repo builds `librelate_ffi.so` for `arm64-v8a` with cargo-ndk and NDK r28, which links 16 KB ELF alignment by default. The build checks that every `PT_LOAD` segment is 16 KB aligned, strips the library, and copies it to `jniLibs`. The `.so` is not committed.
+
+On Android the client loads the library by name through JNA's Android archive (`net.java.dev.jna:jna` AAR). `android.jar` has no `java.util.HexFormat`, so the build script replaces that one helper in the staged `NativeLoader` with the same lowercase hex. The staged sources are gitignored.
+
+Reads and writes are split with `Connection.classify`. `read_cypher` runs only a statement classified as `READ`. Anything else becomes a proposal. Approving a proposal is the only path that executes it, and on the Relate backend that run is a transaction (`begin` / `commit`, `rollback` on failure). The in-memory stub records the decision and does not execute Cypher.
+
+## What is verified and what is stubbed
+
+Verified in unit tests, without a device:
+
+- `get_schema`, `read_cypher`, and `propose_write` answer JSON-RPC `tools/call`.
+- A write sent to `read_cypher` is refused and does not add nodes.
+- `propose_write` stores a pending proposal and does not add nodes.
+- Approving that proposal on the in-memory store still does not execute the statement.
+- `POST /mcp` on the local Ktor server returns a schema response.
+
+Not verified here:
+
+- Loading `librelate_ffi.so` on an emulator or a phone, and running Cypher against `pocket.rl`.
+- The judge command. `make demo` prints a placeholder and exits. It does not start Relate or a web viewer yet.
+- Agent tokens, the change-journal nodes `(:Change)`, LAN discovery, and the cloud relay.
+
+The debug APK workflow builds the native library and uploads the APK. That checks the compile and the 16 KB alignment. It does not boot Android.
+
+## Build
+
+Requirements: JDK 21, Android SDK 35, Android NDK `28.2.13676358`, rustup (the script installs Rust 1.99.1 and cargo-ndk 4.1.2). The phone or emulator ABI is `arm64-v8a`. `minSdk` is 26.
+
+```sh
+export ANDROID_HOME="$HOME/android-sdk"   # or the SDK you already have
+bash scripts/build-relate-android.sh      # clones Relate, builds the .so, stages Java
+cd android && ./gradlew :mcp:test assembleDebug
+```
+
+`SKIP_NATIVE=1 bash scripts/build-relate-android.sh` only stages the Java client, which is enough to compile the app. Without the `.so`, the process logs that Relate did not open and uses the in-memory graph.
+
+The debug APK is `android/app/build/outputs/apk/debug/app-debug.apk`. GitHub Actions (`.github/workflows/debug-apk.yml`) runs the same native build and uploads that APK as `pocket-memory-debug-apk`.
+
+```sh
+make demo
+```
+
+## Layout
+
+| Path | Role |
+|---|---|
+| `android/app` | Compose UI: graph list, search and read-only Cypher, node and relationship edit, approvals |
+| `android/mcp` | MCP JSON-RPC (`POST /mcp`) and the `GraphStore` interface, including the in-memory stub |
+| `android/relate-client` | Upstream Java client, compiled into the app, plus JNA |
+| `scripts/build-relate-android.sh` | Pinned Relate checkout, `librelate_ffi.so`, Java sources |
+| `docs/PLAN.md` | Project plan |
+
+The MCP server binds to `0.0.0.0:8765` only after you tap **Start MCP**. This scaffold has no agent token. Do not expose that port on a network you do not trust. The approval screen is the write gate.
+
+## License of upstream code
+
+The Relate engine and Java client are Apache-2.0, from https://github.com/relatedb/relate at the commit named above. This scaffold does not ship their logo or imply that Neo4j approves the app.

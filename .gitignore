@@ -1,0 +1,24 @@
+# Built artifacts. The Relate shared library is produced by
+# scripts/build-relate-android.sh and must not be committed.
+*.so
+*.dll
+*.dylib
+*.a
+*.apk
+*.aab
+*.aar
+
+# Upstream checkout and native build output.
+.cache/
+
+# Android / Gradle
+android/.gradle/
+android/**/build/
+android/local.properties
+android/app/src/main/jniLibs/
+android/relate-client/src/main/java/
+
+# Editors and OS
+.idea/
+*.iml
+.DS_Store
