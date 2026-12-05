@@ -41,7 +41,19 @@ data class GraphNode(
 ) {
     val name: String
         get() = properties["name"] ?: properties["title"] ?: id
+
+    /** Name a person would recognise. Never an element id. */
+    fun displayName(): String {
+        listOf(properties["name"], properties["title"]).forEach { raw ->
+            val value = raw?.trim().orEmpty()
+            if (value.isNotEmpty() && !value.isElementId(id)) return value
+        }
+        return labels.firstOrNull { it.isNotBlank() } ?: "Untitled"
+    }
 }
+
+private fun String.isElementId(id: String): Boolean =
+    this == id || "rl-id" in this || Regex("^\\d+:").containsMatchIn(this)
 
 data class GraphRelationship(
     val id: String,

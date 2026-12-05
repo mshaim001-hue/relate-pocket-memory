@@ -138,11 +138,11 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         if (statement.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             val proposal = runCatching {
-                store.proposeWrite(statement, "Proposed from the search screen", "owner")
+                store.proposeWrite(statement, "From this phone", "owner")
             }
             _state.update {
                 it.copy(message = proposal.fold(
-                    onSuccess = { created -> "Proposal ${created.id} is pending. The statement was not executed." },
+                    onSuccess = { "Waiting for your approval." },
                     onFailure = { err -> err.message },
                 ))
             }
@@ -190,7 +190,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             }
             _state.update {
                 it.copy(message = saved.fold(
-                    onSuccess = { node -> "Saved ${node.labels.firstOrNull() ?: "node"} ${node.name}." },
+                    onSuccess = { "Saved." },
                     onFailure = { err -> err.message },
                 ))
             }
@@ -213,11 +213,37 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             }
             _state.update {
                 it.copy(message = saved.fold(
-                    onSuccess = { rel -> "Saved ${rel.type}." },
+                    onSuccess = { "Saved." },
                     onFailure = { err -> err.message },
                 ))
             }
             reload()
+        }
+    }
+
+    fun beginAdd() {
+        _state.update {
+            it.copy(
+                selectedId = null,
+                editLabel = "Post",
+                editName = "",
+                editKey = "",
+                editValue = "",
+                relType = "ABOUT",
+                relFrom = "",
+                relTo = "",
+            )
+        }
+    }
+
+    fun pickEndpoint(id: String) {
+        _state.update { current ->
+            when {
+                current.relFrom == id -> current.copy(relFrom = "")
+                current.relTo == id -> current.copy(relTo = "")
+                current.relFrom.isBlank() -> current.copy(relFrom = id)
+                else -> current.copy(relTo = id)
+            }
         }
     }
 
@@ -252,11 +278,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         _state.update {
             it.copy(
                 relayUrl = url,
-                message = if (wrote.isSuccess) {
-                    "Saved the relay settings on this phone."
-                } else {
-                    "Could not store the token in encrypted preferences."
-                },
+                message = if (wrote.isSuccess) "Saved." else "Could not save.",
             )
         }
     }
@@ -265,12 +287,12 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         val url = _state.value.relayUrl.trim().ifBlank { RelaySettingsStore.DEFAULT_URL }
         val token = _state.value.relayToken
         if (token.isBlank()) {
-            _state.update { it.copy(message = "Phone token is required.") }
+            _state.update { it.copy(message = "Add a token first.") }
             return
         }
         val wrote = runCatching { settings.write(url, token, wanted = true) }
         if (wrote.isFailure) {
-            _state.update { it.copy(message = "Could not store the token in encrypted preferences.") }
+            _state.update { it.copy(message = "Could not save.") }
             return
         }
         _state.update { it.copy(relayUrl = url, relayPhase = RelayPhase.CONNECTING, relayDetail = "Connecting…") }
@@ -295,7 +317,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         val url = _state.value.relayUrl.trim()
         val token = _state.value.relayToken
         if (url.isEmpty() || token.isEmpty()) {
-            _state.update { it.copy(message = "Relay URL and phone token are required.") }
+            _state.update { it.copy(message = "Add the relay and token first.") }
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -305,7 +327,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             }
             _state.update {
                 it.copy(message = uploaded.fold(
-                    onSuccess = { code -> "Encrypted snapshot uploaded ($code). The relay cannot read it." },
+                    onSuccess = { "Uploaded." },
                     onFailure = { err -> err.message },
                 ))
             }
@@ -316,7 +338,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             if (server.isRunning) {
                 server.stop()
-                _state.update { it.copy(mcpRunning = false, mcpPort = null, message = "MCP server stopped.") }
+                _state.update { it.copy(mcpRunning = false, mcpPort = null, message = "Stopped.") }
             } else {
                 val port = runCatching { server.start(port = 8765, host = "0.0.0.0") }
                 _state.update {
@@ -325,7 +347,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
                             it.copy(
                                 mcpRunning = true,
                                 mcpPort = bound,
-                                message = "MCP listening on port $bound. No token yet; use a trusted network.",
+                                message = "On.",
                             )
                         },
                         onFailure = { err -> it.copy(message = err.message) },
@@ -348,7 +370,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             val result = runCatching { store.revokeRule(id) }
             _state.update {
                 it.copy(message = result.fold(
-                    onSuccess = { "Rule revoked. Similar writes will wait for you again." },
+                    onSuccess = { "Revoked." },
                     onFailure = { err -> err.message },
                 ))
             }
@@ -372,8 +394,11 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             _state.update {
                 it.copy(message = result.fold(
                     onSuccess = { proposal ->
-                        val extra = proposal.error?.let { err -> " $err" }.orEmpty()
-                        "${proposal.status.wire()} ${proposal.id}.$extra"
+                        proposal.error?.takeUnless { it == Provenance.STUB_NOTE } ?: when (proposal.status) {
+                            ProposalStatus.APPROVED, ProposalStatus.AUTO_APPROVED -> "Allowed."
+                            ProposalStatus.REJECTED -> "Rejected."
+                            ProposalStatus.PENDING -> "Waiting."
+                        }
                     },
                     onFailure = { err -> err.message },
                 ))
@@ -385,8 +410,6 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     private fun reload() {
         val snap = store.snapshot()
         val content = snap.nodes.filter(Provenance::isContent)
-        val label = _state.value.label
-        val nodes = if (label == null) content else content.filter { label in it.labels }
         val freshAuto = snap.proposals.filter { proposal ->
             proposal.status == ProposalStatus.AUTO_APPROVED && proposal.error == null && proposal.id !in seenAuto
         }
@@ -395,14 +418,14 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 backend = snap.backend,
                 backendDetail = snap.backendDetail,
-                nodes = nodes,
+                nodes = content,
                 relationships = snap.relationships.filter { rel ->
-                    content.any { it.id == rel.fromId } && content.any { it.id == rel.toId }
+                    content.any { node -> node.id == rel.fromId } && content.any { node -> node.id == rel.toId }
                 },
                 proposals = snap.proposals,
                 rules = snap.rules,
-                hits = if (it.search.isBlank()) nodes else it.hits.filter(Provenance::isContent),
-                notice = if (freshAuto.isNotEmpty()) "Auto-approved a similar write." else it.notice,
+                hits = if (it.search.isBlank()) content else it.hits.filter(Provenance::isContent),
+                message = if (freshAuto.isNotEmpty() && it.message == null) "Similar write allowed." else it.message,
             )
         }
     }

@@ -71,6 +71,10 @@ jobs:
       - name: Build librelate_ffi.so and stage the Java client
         run: bash scripts/build-relate-android.sh
 
+      - name: Layout checks
+        working-directory: android
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
       - name: Assemble debug APK
         working-directory: android
         run: ./gradlew assembleDebug --stacktrace

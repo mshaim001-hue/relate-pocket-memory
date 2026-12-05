@@ -2,424 +2,392 @@ package dev.underdot.pocketmemory.ui
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import android.Manifest
-import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.material3.AssistChip
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import dev.underdot.pocketmemory.data.ApprovalRule
-import dev.underdot.pocketmemory.data.GraphNode
-import dev.underdot.pocketmemory.data.GraphRelationship
 import dev.underdot.pocketmemory.data.ProposalStatus
 import dev.underdot.pocketmemory.data.WriteProposal
 import dev.underdot.pocketmemory.relay.RelayPhase
-import dev.underdot.pocketmemory.relay.RelaySettingsStore
 
 @Composable
-fun GraphScreen(state: PocketUiState, model: PocketViewModel) {
-    val labels = state.nodes.flatMap { it.labels }.distinct().sorted()
-    val selected = state.nodes.find { it.id == state.selectedId }
-    val links = selected?.let { node -> state.relationships.filter { it.fromId == node.id || it.toId == node.id } }.orEmpty()
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)) {
-        Text("Pocket Memory", style = MaterialTheme.typography.headlineMedium)
-        Text(state.relayDetail, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-        Text(state.backendDetail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Message(state, model)
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            FilterChip(selected = state.label == null, onClick = { model.selectLabel(null) }, label = { Text("All") })
-            labels.forEach { label ->
-                FilterChip(
-                    selected = state.label == label,
-                    onClick = { model.selectLabel(label) },
-                    label = { Text(label) },
-                )
-            }
-        }
-        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(state.nodes, key = { it.id }) { node ->
-                NodeCard(node, selected = node.id == state.selectedId, onClick = { model.selectNode(node.id) })
-            }
-            if (state.nodes.isEmpty()) {
-                item { Text("No nodes for this label.") }
-            }
-        }
-        if (selected != null) {
-            Card(Modifier.fillMaxWidth().padding(top = 8.dp)) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(selected.name, style = MaterialTheme.typography.titleMedium)
-                    Text(selected.labels.joinToString(" · "), color = MaterialTheme.colorScheme.primary)
-                    selected.properties.forEach { (key, value) ->
-                        Text("$key  $value", style = MaterialTheme.typography.bodyMedium)
-                    }
-                    Text("Links", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 4.dp))
-                    if (links.isEmpty()) {
-                        Text("No relationships.", style = MaterialTheme.typography.bodySmall)
-                    }
-                    links.forEach { rel -> Text(formatLink(rel, state.nodes), style = MaterialTheme.typography.bodyMedium) }
-                    TextButton(onClick = {
-                        model.loadSelectedIntoEditor()
-                    }) { Text("Edit this node") }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun SearchScreen(state: PocketUiState, model: PocketViewModel) {
+internal fun EditScreen(
+    state: PocketUiState,
+    onBack: () -> Unit,
+    onLabel: (String) -> Unit,
+    onName: (String) -> Unit,
+    onKey: (String) -> Unit,
+    onValue: (String) -> Unit,
+    onSaveNode: () -> Unit,
+    onType: (String) -> Unit,
+    onPick: (String) -> Unit,
+    onSaveLink: () -> Unit,
+) {
+    val from = state.nodes.find { it.id == state.relFrom }
+    val to = state.nodes.find { it.id == state.relTo }
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
     ) {
-        Text("Search", style = MaterialTheme.typography.headlineMedium)
-        OutlinedTextField(
-            value = state.search,
-            onValueChange = model::setSearch,
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Name, label, or property") },
-            singleLine = true,
-        )
-        Button(onClick = model::runSearch) { Text("Search") }
-        state.hits.forEach { node ->
-            NodeCard(node, selected = false, onClick = { model.selectNode(node.id) })
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
+            OneLine(
+                if (state.selectedId == null) "Add" else state.nodes.find { it.id == state.selectedId }?.displayName() ?: "Edit",
+                style = MaterialTheme.typography.titleLarge,
+            )
         }
-        Text("Read-only Cypher", style = MaterialTheme.typography.titleMedium)
-        Text(
-            "A statement that is not a read is refused. It can be stored as a proposal, which does not change the graph.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        OutlinedTextField(
-            value = state.cypher,
-            onValueChange = model::setCypher,
-            modifier = Modifier.fillMaxWidth(),
-            minLines = 3,
-            label = { Text("Cypher") },
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = model::runCypher) { Text("Run read") }
-            OutlinedButton(onClick = model::proposeCypher) { Text("Propose write") }
-        }
-        state.cypherText?.let { text ->
-            Text(text, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-        }
-        Message(state, model)
-    }
-}
-
-@Composable
-fun EditScreen(state: PocketUiState, model: PocketViewModel) {
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text("Edit", style = MaterialTheme.typography.headlineMedium)
-        Text(
-            "Owner edits are applied directly. Agent writes stay on the Approvals screen until you accept them.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        Text("Node", style = MaterialTheme.typography.titleMedium)
-        OutlinedTextField(
-            value = state.editLabel,
-            onValueChange = { model.setEdit(label = it) },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Label") },
-            singleLine = true,
-        )
-        OutlinedTextField(
-            value = state.editName,
-            onValueChange = { model.setEdit(name = it) },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Name") },
-            singleLine = true,
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            OutlinedTextField(
+                value = state.editLabel,
+                onValueChange = onLabel,
+                modifier = Modifier.fillMaxWidth(),
+                label = { OneLine("Label", style = MaterialTheme.typography.bodyLarge) },
+                singleLine = true,
+            )
+            OutlinedTextField(
+                value = state.editName,
+                onValueChange = onName,
+                modifier = Modifier.fillMaxWidth(),
+                label = { OneLine("Name", style = MaterialTheme.typography.bodyLarge) },
+                singleLine = true,
+            )
             OutlinedTextField(
                 value = state.editKey,
-                onValueChange = { model.setEdit(key = it) },
-                modifier = Modifier.weight(1f),
-                label = { Text("Property") },
+                onValueChange = onKey,
+                modifier = Modifier.fillMaxWidth(),
+                label = { OneLine("Property", style = MaterialTheme.typography.bodyLarge) },
                 singleLine = true,
             )
             OutlinedTextField(
                 value = state.editValue,
-                onValueChange = { model.setEdit(value = it) },
-                modifier = Modifier.weight(1f),
-                label = { Text("Value") },
+                onValueChange = onValue,
+                modifier = Modifier.fillMaxWidth(),
+                label = { OneLine("Value", style = MaterialTheme.typography.bodyLarge) },
                 singleLine = true,
             )
+            Button(
+                onClick = onSaveNode,
+                enabled = state.editName.isNotBlank(),
+                modifier = Modifier.fillMaxWidth(),
+            ) { OneLine("Save", style = MaterialTheme.typography.labelLarge) }
+            if (state.nodes.isNotEmpty()) {
+                OutlinedTextField(
+                    value = state.relType,
+                    onValueChange = onType,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { OneLine("Link", style = MaterialTheme.typography.bodyLarge) },
+                    singleLine = true,
+                )
+                if (from != null) {
+                    OneLine(
+                        if (to != null) "${from.displayName()} → ${to.displayName()}" else "${from.displayName()} →",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                }
+                if (to == null) {
+                    OneLine(if (from == null) "From" else "To", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                }
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    state.nodes.forEach { node ->
+                        PocketChip(
+                            selected = node.id == state.relFrom || node.id == state.relTo,
+                            text = node.displayName(),
+                            onClick = { onPick(node.id) },
+                        )
+                    }
+                }
+                Button(
+                    onClick = onSaveLink,
+                    enabled = state.relType.isNotBlank() && state.relFrom.isNotBlank() && state.relTo.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { OneLine("Add link", style = MaterialTheme.typography.labelLarge) }
+            }
         }
-        Button(onClick = model::saveNode) {
-            Text(if (state.selectedId == null) "Add node" else "Save selected node")
-        }
-        Text("Relationship", style = MaterialTheme.typography.titleMedium)
-        Text("Use node ids from the graph list.", style = MaterialTheme.typography.bodySmall)
-        OutlinedTextField(
-            value = state.relType,
-            onValueChange = { model.setRel(type = it) },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Type") },
-            singleLine = true,
-        )
-        OutlinedTextField(
-            value = state.relFrom,
-            onValueChange = { model.setRel(from = it) },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("From id") },
-            singleLine = true,
-        )
-        OutlinedTextField(
-            value = state.relTo,
-            onValueChange = { model.setRel(to = it) },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("To id") },
-            singleLine = true,
-        )
-        Button(onClick = model::saveRelationship) { Text("Add relationship") }
-        state.nodes.take(12).forEach { node ->
-            AssistChip(
-                onClick = {
-                    if (state.relFrom.isBlank()) model.setRel(from = node.id) else model.setRel(to = node.id)
-                },
-                label = { Text("${node.name}  ${node.id}") },
-            )
-        }
-        Message(state, model)
     }
 }
 
 @Composable
-fun ApprovalsScreen(state: PocketUiState, model: PocketViewModel) {
+internal fun QueryScreen(
+    state: PocketUiState,
+    onBack: () -> Unit,
+    onCypher: (String) -> Unit,
+    onRun: () -> Unit,
+    onPropose: () -> Unit,
+) {
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
+            OneLine("Query", style = MaterialTheme.typography.titleLarge)
+        }
+        Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            OutlinedTextField(
+                value = state.cypher,
+                onValueChange = onCypher,
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 3,
+                label = { OneLine("Cypher", style = MaterialTheme.typography.bodyLarge) },
+            )
+            Button(onClick = onRun, modifier = Modifier.fillMaxWidth()) {
+                OneLine("Run", style = MaterialTheme.typography.labelLarge)
+            }
+            OutlinedButton(onClick = onPropose, modifier = Modifier.fillMaxWidth()) {
+                OneLine("Propose", style = MaterialTheme.typography.labelLarge)
+            }
+            state.cypherText?.let { text ->
+                Text(text, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ApprovalsScreen(
+    state: PocketUiState,
+    onAllow: (String) -> Unit,
+    onAlways: (String) -> Unit,
+    onReject: (String) -> Unit,
+) {
     val pending = state.proposals.filter { it.status == ProposalStatus.PENDING }
-    val recent = state.proposals.filter { it.status != ProposalStatus.PENDING }
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Text("Approvals", style = MaterialTheme.typography.headlineMedium)
-        Text(
-            "Allow runs this write. Always allow similar remembers the agent and the shape, not the text. Delete is never remembered.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        Text(state.relayDetail, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 8.dp))
-        Notice(state, model)
-        Message(state, model)
-        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Text("Approvals", style = MaterialTheme.typography.titleLarge, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+        if (pending.isEmpty()) {
+            Text("None.", modifier = Modifier.padding(top = 12.dp))
+        }
+        LazyColumn(
+            Modifier.weight(1f).padding(top = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             items(pending, key = { it.id }) { proposal ->
                 ProposalCard(
                     proposal,
-                    onAllow = { model.approve(proposal.id) },
-                    onAlways = { model.allowSimilar(proposal.id) },
-                    onReject = { model.reject(proposal.id) },
+                    onAllow = { onAllow(proposal.id) },
+                    onAlways = { onAlways(proposal.id) },
+                    onReject = { onReject(proposal.id) },
                 )
             }
-            if (pending.isEmpty()) {
-                item { Text("No writes waiting. Connect in Settings to receive queued proposals.") }
-            }
-            if (recent.isNotEmpty()) {
-                item { Text("Recent", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp)) }
-                items(recent, key = { "recent-${it.id}" }) { proposal ->
-                    Text(
-                        "${proposal.status.wire()}  ${proposal.shape.ifBlank { proposal.statement }}",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-            }
         }
     }
 }
 
 @Composable
-fun RulesScreen(state: PocketUiState, model: PocketViewModel) {
-    val active = state.rules.filter { !it.revoked }
-    val revoked = state.rules.filter { it.revoked }
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Text("Rules", style = MaterialTheme.typography.headlineMedium)
-        Text(
-            "A rule is the agent plus the write shape. Revoke stops future auto-approval. The rule stays in the graph.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        Notice(state, model)
-        Message(state, model)
-        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (active.isEmpty()) {
-                item { Text("No rules yet. On a proposal, Always allow similar saves one.") }
-            }
-            items(active, key = { it.id }) { rule ->
-                RuleCard(rule, onRevoke = { model.revokeRule(rule.id) })
-            }
-            if (revoked.isNotEmpty()) {
-                item { Text("Revoked", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp)) }
-                items(revoked, key = { "revoked-${it.id}" }) { rule ->
-                    RuleCard(rule, onRevoke = null)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun SettingsScreen(state: PocketUiState, model: PocketViewModel) {
-    val context = LocalContext.current
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-        model.connectRelay()
-    }
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text("Settings", style = MaterialTheme.typography.headlineMedium)
-        Text(state.relayDetail, color = MaterialTheme.colorScheme.primary)
-        Text(
-            "The phone token is stored in encrypted preferences on this device. It is not written to logs.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        OutlinedTextField(
-            value = state.relayUrl,
-            onValueChange = model::setRelayUrl,
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Relay URL") },
-            placeholder = { Text(RelaySettingsStore.DEFAULT_URL) },
-            singleLine = true,
-        )
-        OutlinedTextField(
-            value = state.relayToken,
-            onValueChange = model::setRelayToken,
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Phone token") },
-            visualTransformation = PasswordVisualTransformation(),
-            singleLine = true,
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = model::saveRelay) { Text("Save") }
-            if (state.relayPhase == RelayPhase.DISCONNECTED) {
-                Button(onClick = {
-                    val needsPermission = Build.VERSION.SDK_INT >= 33 &&
-                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-                        android.content.pm.PackageManager.PERMISSION_GRANTED
-                    if (needsPermission) permission.launch(Manifest.permission.POST_NOTIFICATIONS) else model.connectRelay()
-                }) { Text("Connect") }
-            } else {
-                Button(onClick = model::disconnectRelay) { Text("Disconnect") }
-            }
-        }
-        OutlinedButton(onClick = model::uploadSnapshot) { Text("Upload snapshot") }
-        Text(
-            "The snapshot is AES-GCM ciphertext. The relay stores it and cannot decrypt it. On Xiaomi, allow autostart if the connection drops with the screen off.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = model::toggleMcp) {
-                Text(if (state.mcpRunning) "Stop MCP" else "Start MCP")
-            }
-            if (state.mcpPort != null) {
-                Text("POST /mcp  port ${state.mcpPort}", modifier = Modifier.padding(top = 12.dp))
-            }
-        }
-        Notice(state, model)
-        Message(state, model)
-    }
-}
-
-@Composable
-private fun NodeCard(node: GraphNode, selected: Boolean, onClick: () -> Unit) {
-    Card(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(12.dp)) {
-            Text(node.name, style = MaterialTheme.typography.titleMedium)
-            Text(
-                node.labels.joinToString(" · ") + "  " + node.id,
-                style = MaterialTheme.typography.bodySmall,
-                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-@Composable
-private fun ProposalCard(
+internal fun ProposalCard(
     proposal: WriteProposal,
     onAllow: () -> Unit,
     onAlways: () -> Unit,
     onReject: () -> Unit,
 ) {
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("${proposal.status.wire()}  ${proposal.agent}", style = MaterialTheme.typography.labelLarge)
-            Text(proposal.statement, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
-            if (proposal.shape.isNotBlank()) {
-                Text(proposal.shape, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LabelBadge("Agent", Modifier.size(32.dp))
+                OneLine(
+                    proposal.agent.ifBlank { "Agent" },
+                    style = MaterialTheme.typography.titleMedium,
+                )
             }
             if (proposal.reason.isNotBlank()) {
-                Text(proposal.reason, style = MaterialTheme.typography.bodySmall)
+                Text(proposal.reason, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-            proposal.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-            if (proposal.status == ProposalStatus.PENDING) {
-                Button(onClick = onAllow, modifier = Modifier.fillMaxWidth()) { Text("Allow") }
-                if (proposal.canRemember) {
-                    OutlinedButton(onClick = onAlways, modifier = Modifier.fillMaxWidth()) { Text("Always allow similar") }
+            if (proposal.statement.isNotBlank()) {
+                Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                    Text(
+                        proposal.statement,
+                        modifier = Modifier.fillMaxWidth().padding(8.dp),
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 8,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                TextButton(onClick = onReject) { Text("Reject") }
+            }
+            proposal.error?.takeUnless { it == dev.underdot.pocketmemory.data.Provenance.STUB_NOTE }?.let { error ->
+                OneLine(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            Button(onClick = onAllow, modifier = Modifier.fillMaxWidth()) {
+                OneLine("Allow", style = MaterialTheme.typography.labelLarge)
+            }
+            if (proposal.canRemember) {
+                OutlinedButton(onClick = onAlways, modifier = Modifier.fillMaxWidth()) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        OneLine("Always allow", style = MaterialTheme.typography.labelLarge)
+                        OneLine("for similar writes", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+            TextButton(
+                onClick = onReject,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            ) { OneLine("Reject", style = MaterialTheme.typography.labelLarge) }
+        }
+    }
+}
+
+@Composable
+internal fun RulesScreen(state: PocketUiState, onRevoke: (String) -> Unit) {
+    val active = state.rules.filter { !it.revoked }
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Text("Rules", style = MaterialTheme.typography.titleLarge, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+        if (active.isEmpty()) {
+            Text("None.", modifier = Modifier.padding(top = 12.dp))
+        }
+        LazyColumn(
+            Modifier.weight(1f).padding(top = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(active, key = { it.id }) { rule ->
+                RuleCard(rule, onRevoke = { onRevoke(rule.id) })
             }
         }
     }
 }
 
 @Composable
-private fun RuleCard(rule: ApprovalRule, onRevoke: (() -> Unit)?) {
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(rule.agent, style = MaterialTheme.typography.titleMedium)
-            Text(rule.shape, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-            Text("Auto-approved ${rule.autoApproved}", style = MaterialTheme.typography.bodyMedium)
-            Text(rule.createdAt, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (onRevoke != null) {
-                OutlinedButton(onClick = onRevoke) { Text("Revoke") }
-            } else {
-                Text("Revoked", style = MaterialTheme.typography.labelLarge)
+private fun RuleCard(rule: ApprovalRule, onRevoke: () -> Unit) {
+    val shape = plainShape(rule.shape)
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            OneLine(rule.agent.ifBlank { "Agent" }, style = MaterialTheme.typography.titleMedium)
+            if (shape.isNotBlank()) {
+                OneLine(shape, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (rule.autoApproved == 1) {
+                OneLine("Used once", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else if (rule.autoApproved > 1) {
+                OneLine("Used ${rule.autoApproved} times", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            OutlinedButton(onClick = onRevoke, modifier = Modifier.fillMaxWidth()) {
+                OneLine("Revoke", style = MaterialTheme.typography.labelLarge)
             }
         }
     }
 }
 
 @Composable
-private fun Message(state: PocketUiState, model: PocketViewModel) {
-    val text = state.message ?: return
-    TextButton(onClick = model::clearMessage) { Text(text) }
-}
-
-@Composable
-private fun Notice(state: PocketUiState, model: PocketViewModel) {
-    val text = state.notice ?: return
-    TextButton(onClick = model::clearNotice) {
-        Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant)
+internal fun SettingsScreen(
+    state: PocketUiState,
+    onUrl: (String) -> Unit,
+    onToken: (String) -> Unit,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit,
+    onUpload: () -> Unit,
+    onToggleMcp: () -> Unit,
+) {
+    var menu by remember { mutableStateOf(false) }
+    val connected = state.relayPhase != RelayPhase.DISCONNECTED
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Settings",
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.titleLarge,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Box {
+                IconButton(onClick = { menu = true }) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = "More")
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(
+                        text = { OneLine("Upload", style = MaterialTheme.typography.bodyLarge) },
+                        onClick = {
+                            menu = false
+                            onUpload()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { OneLine(if (state.mcpRunning) "Stop agent" else "Agent", style = MaterialTheme.typography.bodyLarge) },
+                        onClick = {
+                            menu = false
+                            onToggleMcp()
+                        },
+                    )
+                }
+            }
+        }
+        RelayStatusChip(state.relayPhase)
+        if (state.mcpPort != null) {
+            OneLine("Port ${state.mcpPort}", style = MaterialTheme.typography.bodyMedium)
+        }
+        OutlinedTextField(
+            value = state.relayUrl,
+            onValueChange = onUrl,
+            modifier = Modifier.fillMaxWidth(),
+            label = { OneLine("Relay", style = MaterialTheme.typography.bodyLarge) },
+            singleLine = true,
+        )
+        OutlinedTextField(
+            value = state.relayToken,
+            onValueChange = onToken,
+            modifier = Modifier.fillMaxWidth(),
+            label = { OneLine("Token", style = MaterialTheme.typography.bodyLarge) },
+            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+            singleLine = true,
+        )
+        if (connected && state.relayPhase != RelayPhase.CONNECTING) {
+            Button(onClick = onDisconnect, modifier = Modifier.fillMaxWidth()) {
+                OneLine("Disconnect", style = MaterialTheme.typography.labelLarge)
+            }
+        } else if (state.relayPhase == RelayPhase.DISCONNECTED) {
+            Button(
+                onClick = onConnect,
+                enabled = state.relayToken.isNotBlank(),
+                modifier = Modifier.fillMaxWidth(),
+            ) { OneLine("Connect", style = MaterialTheme.typography.labelLarge) }
+        }
     }
-}
-
-private fun formatLink(rel: GraphRelationship, nodes: List<GraphNode>): String {
-    fun name(id: String) = nodes.find { it.id == id }?.name ?: id
-    return "${name(rel.fromId)}  —${rel.type}→  ${name(rel.toId)}"
 }

@@ -35,7 +35,7 @@ Not verified here:
 
 The debug APK workflow builds the native library and uploads the APK. That checks the compile and the 16 KB alignment. It does not boot Android.
 
-The phone has a Settings screen for the relay URL and the phone token. The token is stored with EncryptedSharedPreferences and is not logged. Connect opens a foreground service so the socket can stay up with the screen off. Queued `propose_write` calls show up on Approvals with Allow, Always allow similar, and Reject. Always allow similar stores a `(:Rule)` linked to the `(:Change)` that created it. A later write from the same agent with the same shape (operations, labels, relationship types; not the literal values) is applied and logged as `auto-approved`. DELETE and DETACH DELETE are never auto-approved. The Rules screen lists rules, the auto-approve count, and a one-tap revoke. The first launch seeds a demo graph when the store is empty.
+The phone has a Settings screen for the relay URL and the phone token. The token is stored with EncryptedSharedPreferences and is not logged. Connect opens a foreground service so the socket can stay up with the screen off. Queued `propose_write` calls show up on Approvals with Allow, Always allow, and Reject. Always allow stores a `(:Rule)` linked to the `(:Change)` that created it. A later write from the same agent with the same shape (operations, labels, relationship types; not the literal values) is applied and logged as `auto-approved`. DELETE and DETACH DELETE are never auto-approved. The Rules screen lists rules, the auto-approve count, and a one-tap revoke. The first launch seeds a demo graph when the store is empty.
 
 `GET /` on the relay is a public status page for judges. See `relay/README.md`.
 
@@ -61,7 +61,7 @@ make demo
 
 | Path | Role |
 |---|---|
-| `android/app` | Compose UI: graph, search, edit, approvals, rules, and relay settings |
+| `android/app` | Compose UI: graph, node detail, approvals, rules, and relay settings. Search sits on the graph. Add and edit are a button. Query is in the graph menu. |
 | `android/mcp` | MCP JSON-RPC (`POST /mcp`) and the `GraphStore` interface, including the in-memory stub |
 | `android/relate-client` | Upstream Java client, compiled into the app, plus JNA |
 | `scripts/build-relate-android.sh` | Pinned Relate checkout, `librelate_ffi.so`, Java sources |

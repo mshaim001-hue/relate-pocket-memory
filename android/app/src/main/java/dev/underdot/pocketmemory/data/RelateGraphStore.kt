@@ -461,8 +461,14 @@ class RelateGraphStore(
         }
 
         private fun asStringMap(value: Any?): Map<String, String> = when (value) {
+            is Node -> asStringMap(value.properties)
             is Map<*, *> -> value.entries.mapNotNull { (key, item) ->
-                key?.toString()?.let { it to (item?.toString() ?: "") }
+                val name = key?.toString() ?: return@mapNotNull null
+                name to when (item) {
+                    null -> ""
+                    is Node -> asStringMap(item.properties).entries.joinToString(", ") { "${it.key}=${it.value}" }
+                    else -> item.toString()
+                }
             }.toMap()
             else -> emptyMap()
         }
