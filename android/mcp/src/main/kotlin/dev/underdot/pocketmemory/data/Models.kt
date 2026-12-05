@@ -143,7 +143,11 @@ interface GraphStore {
     /** Run this one write. Does not save a rule. */
     fun approve(id: String): WriteProposal
 
-    /** Run this write and save a rule for the same agent and shape. */
+    /**
+     * Run this write and save a rule for the same agent and shape.
+     * Every other pending proposal with that shape is applied in created order
+     * and logged as auto-approved with an APPROVED_BY link to the rule.
+     */
     fun allowSimilar(id: String): WriteProposal
 
     fun reject(id: String): WriteProposal

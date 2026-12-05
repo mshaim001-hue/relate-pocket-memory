@@ -236,6 +236,8 @@ class RelateGraphStore(
             throw IllegalArgumentException("this write cannot be remembered")
         }
         val now = Instant.now().toString()
+        val canonical = shape.canonical()
+        var ruleId: String? = null
         val created = applyAndRecord(current.statement) {
             exec(
                 """
@@ -246,15 +248,16 @@ class RelateGraphStore(
                 mapOf("id" to id, "now" to now),
             )
             if (remember) {
-                exec(
+                val rows = exec(
                     """
                     MATCH (c) WHERE elementId(c) = ${'$'}id
                     CREATE (r:Rule {name: 'Rule', agent: ${'$'}agent, shape: ${'$'}shape, createdAt: ${'$'}now})
                     CREATE (r)-[:CREATED_FROM]->(c)
                     RETURN elementId(r) AS id
                     """.trimIndent(),
-                    mapOf("id" to id, "agent" to current.agent, "shape" to shape.canonical(), "now" to now),
+                    mapOf("id" to id, "agent" to current.agent, "shape" to canonical, "now" to now),
                 )
+                ruleId = rows.firstOrNull()?.get("id")?.let { render(it) }?.takeIf { it.isNotBlank() }
             }
             id
         }
@@ -269,8 +272,64 @@ class RelateGraphStore(
             tick()
             return snapshot().proposals.first { it.id == id }
         }
+        val savedRule = ruleId
+        if (remember && !savedRule.isNullOrBlank()) {
+            applyPendingMatches(savedRule, current.agent, canonical, exceptId = id)
+        }
         tick()
         snapshot().proposals.first { it.id == id }
+    }
+
+    /**
+     * Writes that were already waiting when the rule was saved. Each one is its
+     * own transaction, in createdAt order, and is logged as auto-approved with
+     * an APPROVED_BY link to the rule. A failure leaves that one pending.
+     */
+    private fun applyPendingMatches(ruleId: String, agent: String, canonical: String, exceptId: String) {
+        val waiting = exec(
+            """
+            MATCH (c:Change {agent: ${'$'}agent, status: 'pending'})
+            WHERE elementId(c) <> ${'$'}except
+            RETURN elementId(c) AS id, c.statement AS statement, c.shape AS shape, c.createdAt AS createdAt
+            ORDER BY c.createdAt, elementId(c)
+            """.trimIndent(),
+            mapOf("agent" to agent, "except" to exceptId),
+        )
+        for (row in waiting) {
+            val changeId = render(row["id"])
+            val statement = render(row["statement"])
+            val stored = render(row["shape"])
+            if (changeId.isBlank() || !matchesRule(agent, statement, stored, agent, canonical)) continue
+            val now = Instant.now().toString()
+            val applied = applyAndRecord(statement) {
+                exec(
+                    """
+                    MATCH (c) WHERE elementId(c) = ${'$'}id AND c.status = 'pending'
+                    SET c.status = 'auto-approved', c.decidedAt = ${'$'}now, c.error = '', c.ruleId = ${'$'}ruleId
+                    WITH c
+                    MATCH (r) WHERE elementId(r) = ${'$'}ruleId
+                    CREATE (c)-[:APPROVED_BY]->(r)
+                    RETURN elementId(c) AS id
+                    """.trimIndent(),
+                    mapOf("id" to changeId, "now" to now, "ruleId" to ruleId),
+                )
+                changeId
+            }
+            if (applied != null) continue
+            val message = lastError ?: "write failed"
+            runCatching {
+                exec(
+                    "MATCH (c) WHERE elementId(c) = \$id SET c.error = \$error RETURN elementId(c) AS id",
+                    mapOf("id" to changeId, "error" to message),
+                )
+            }
+        }
+    }
+
+    private fun matchesRule(agent: String, statement: String, storedShape: String, ruleAgent: String, canonical: String): Boolean {
+        if (agent != ruleAgent) return false
+        val computed = runCatching { shapeOf(statement).canonical() }.getOrNull()
+        return computed == canonical || (computed == null && storedShape == canonical)
     }
 
     private fun shapeOf(statement: String): WriteShape {

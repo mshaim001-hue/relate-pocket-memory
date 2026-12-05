@@ -61,6 +61,53 @@ class ApprovalRuleTest {
     }
 
     @Test
+    fun alwaysAllowAppliesPendingMatchesInCreatedOrder() {
+        val store = InMemoryGraphStore()
+        val earlier = store.proposeWrite(hackathonWrites[1], "p3", "agent-a")
+        val later = store.proposeWrite(hackathonWrites[2], "p4", "agent-a")
+        val chosen = store.proposeWrite(hackathonWrites[0], "p2", "agent-a")
+        val otherAgent = store.proposeWrite(hackathonWrites[0], "other", "agent-b")
+        val otherShape = store.proposeWrite("CREATE (:Post {name:'x'})", "", "agent-a")
+        assertEquals(chosen.shape, earlier.shape)
+        assertEquals(chosen.shape, later.shape)
+        assertEquals(
+            "ops:MERGE,SET|labels:Hackathon,Person,Platform|rels:HOSTED_ON,PARTICIPATES_IN",
+            chosen.shape,
+        )
+
+        store.allowSimilar(chosen.id)
+
+        val snap = store.snapshot()
+        assertEquals(ProposalStatus.APPROVED, snap.proposals.first { it.id == chosen.id }.status)
+        val rule = store.rules().single { !it.revoked }
+        assertEquals(chosen.shape, rule.shape)
+        val expectedOrder = listOf(earlier, later)
+            .sortedWith(compareBy({ it.proposedAt }, { it.id }))
+            .map { it.id }
+        val approvedBy = snap.relationships
+            .filter { it.type == Provenance.APPROVED_BY && it.toId == rule.id }
+            .map { it.fromId }
+        assertEquals(expectedOrder, approvedBy)
+        for (id in expectedOrder) {
+            val proposal = snap.proposals.first { it.id == id }
+            assertEquals(ProposalStatus.AUTO_APPROVED, proposal.status)
+            assertEquals(rule.id, proposal.ruleId)
+        }
+        assertEquals(2, rule.autoApproved)
+        assertEquals(ProposalStatus.PENDING, snap.proposals.first { it.id == otherAgent.id }.status)
+        assertEquals(ProposalStatus.PENDING, snap.proposals.first { it.id == otherShape.id }.status)
+
+        val incoming = store.proposeWrite(
+            "MERGE (a:Person {name:'new'})\nMERGE (b:Hackathon {name:'new'})\nMERGE (c:Platform {name:'new'})\nMERGE (b)-[:HOSTED_ON]->(c)\nMERGE (a)-[:PARTICIPATES_IN]->(b)\nSET b.phase = 'live'",
+            "after the rule",
+            "agent-a",
+        )
+        assertEquals(ProposalStatus.AUTO_APPROVED, incoming.status)
+        assertEquals(rule.id, incoming.ruleId)
+        assertEquals(3, store.rules().single { it.id == rule.id }.autoApproved)
+    }
+
+    @Test
     fun deleteIsNeverAutoApprovedEvenWhenARuleHasThatShape() {
         val store = InMemoryGraphStore()
         val statement = "MATCH (n:Post) DETACH DELETE n"
@@ -127,6 +174,33 @@ class ApprovalRuleTest {
         assertEquals(count, store.snapshot().nodes.size)
         assertTrue(store.snapshot().proposals.isEmpty())
     }
+
+    private val hackathonWrites = listOf(
+        """
+        MERGE (h:Hackathon {name:'Relate'})
+        MERGE (person:Person {name:'Max'})
+        MERGE (platform:Platform {name:'YouTube'})
+        MERGE (h)-[:HOSTED_ON]->(platform)
+        MERGE (person)-[:PARTICIPATES_IN]->(h)
+        SET h.status = 'open'
+        """.trimIndent(),
+        """
+        MERGE (event:Hackathon {title:'Other', year:2026})
+        MERGE (who:Person {email:'a@b.c'})
+        MERGE (site:Platform {id:3})
+        MERGE (event)-[:HOSTED_ON]->(site)
+        MERGE (who)-[:PARTICIPATES_IN]->(event)
+        SET event.note = 'later'
+        """.trimIndent(),
+        """
+        MERGE   (platform:Platform{name:'Telegram'})
+        MERGE (who:Person {name:'Ada'})
+          MERGE (event:Hackathon {name:'X'})
+        MERGE (event)-[:PARTICIPATES_IN]->(who)
+        MERGE (event)-[hosted:HOSTED_ON]->(platform)
+        SET   event.n = 1
+        """.trimIndent(),
+    )
 
     private fun contentIds(store: GraphStore): Set<String> =
         store.snapshot().nodes.filter(Provenance::isContent).map { it.id }.toSet()
