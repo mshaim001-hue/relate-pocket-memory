@@ -31,7 +31,7 @@ Not verified here:
 - Loading `librelate_ffi.so` on an emulator or a phone, and running Cypher against `pocket.rl`.
 - The judge command. `make demo` prints a placeholder and exits. It does not start Relate or a web viewer yet.
 - Agent tokens, the change-journal nodes `(:Change)`, and LAN discovery.
-- A phone or emulator actually dialing the relay. The Worker and the Android client are implemented. Offline `get_schema` and `read_cypher` return `phone offline` because the R2 snapshot is AES-GCM ciphertext and the Worker has no key. See `relay/README.md`.
+- A phone or emulator actually dialing the relay. The Worker and the Android client are implemented. Offline `get_schema` and `read_cypher` return `phone offline` because the snapshot in the Durable Object is AES-GCM ciphertext and the Worker has no key. See `relay/README.md`.
 
 The debug APK workflow builds the native library and uploads the APK. That checks the compile and the 16 KB alignment. It does not boot Android.
 

@@ -23,8 +23,3 @@ class_name = "PhoneSession"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["PhoneSession"]
-
-[[r2_buckets]]
-binding = "SNAPSHOTS"
-bucket_name = "pocket-memory-snapshots"
-preview_bucket_name = "pocket-memory-snapshots"

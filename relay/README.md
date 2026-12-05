@@ -11,9 +11,9 @@ Two secrets, both Wrangler secrets, never committed:
 | `PHONE_TOKEN` | the phone | `Authorization: Bearer …` on `/phone` and `/snapshot` |
 | `CLIENT_TOKEN` | an MCP client | `Authorization: Bearer …` on `POST /mcp` |
 
-## Offline reads are not answered from R2
+## Offline reads are not answered from the snapshot
 
-The phone uploads an AES-GCM snapshot (`X-Snapshot-Format: aes-gcm-v1`) to `PUT /snapshot`. The Worker stores those bytes in R2 at `snapshots/latest.bin` and can hand the same bytes back to the phone with `GET /snapshot`. It does not decrypt them. There is no key binding on the Worker.
+The phone uploads an AES-GCM snapshot (`X-Snapshot-Format: aes-gcm-v1`) to `PUT /snapshot`. The PhoneSession Durable Object stores those bytes in its SQLite storage as `snapshots/latest.bin`, split into 1 MB chunks because a SQL value is limited to about 2 MB. A body over 20 MB is rejected with `413`. `GET /snapshot` returns the same ciphertext. The Worker does not decrypt it. There is no key binding.
 
 Running `get_schema` or `read_cypher` against that object would require the key in the Worker, which means Cloudflare can read the graph. This relay does not do that. While the phone's socket is down, those tools return a tool error whose text is exactly `phone offline`.
 
@@ -21,7 +21,7 @@ Running `get_schema` or `read_cypher` against that object would require the key 
 
 `initialize`, `ping`, and `tools/list` are answered by the Worker when the phone is offline, so a client can still open a session and see the three tools. The server name on that path is `pocket-memory-relay`. When the phone is connected, those methods are forwarded too.
 
-The backup key is created in the Android Keystore on the phone and is not exportable. A lost phone cannot decrypt an older snapshot. That is the zero-knowledge tradeoff: the R2 object survives, and only that device can read it.
+The backup key is created in the Android Keystore on the phone and is not exportable. A lost phone cannot decrypt an older snapshot. That is the zero-knowledge tradeoff: the ciphertext survives in the Durable Object, and only that device can read it.
 
 ## Deploy
 
@@ -31,7 +31,6 @@ From a machine that has a Cloudflare account. This repository does not run these
 cd relay
 npm ci
 npx wrangler login
-npx wrangler r2 bucket create pocket-memory-snapshots
 ```
 
 Edit `account_id` in `wrangler.toml`. Replace `REPLACE_WITH_ACCOUNT_ID` with the account from `npx wrangler whoami`, or delete the line to use the account selected at login.

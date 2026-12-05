@@ -9,13 +9,21 @@ import {
   rpcId,
 } from "./protocol";
 import { encodeRpc, encodeWelcome, parsePhoneMessage } from "./phone";
+import {
+  MAX_SNAPSHOT_BYTES,
+  SNAPSHOT_FORMAT,
+  checkSnapshotRequest,
+  loadSnapshot,
+  saveSnapshot,
+  type ChunkStore,
+} from "./snapshot";
 
 const QUEUE_LIMIT = 100;
 const FORWARD_TIMEOUT_MS = 20_000;
 
 /**
- * One phone session for this relay. Holds the outbound WebSocket and the
- * propose_write queue. It does not read the R2 snapshot.
+ * One phone session for this relay. Holds the outbound WebSocket, the
+ * propose_write queue, and the ciphertext snapshot. It does not decrypt it.
  */
 export class PhoneSession extends DurableObject<Env> {
   private readonly pending = new Map<string, {
@@ -34,6 +42,20 @@ export class PhoneSession extends DurableObject<Env> {
           created_at INTEGER NOT NULL
         )
       `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS snapshot_meta (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          format TEXT NOT NULL,
+          byte_length INTEGER NOT NULL,
+          uploaded_at TEXT NOT NULL
+        )
+      `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS snapshot_chunk (
+          idx INTEGER PRIMARY KEY,
+          bytes BLOB NOT NULL
+        )
+      `);
     });
   }
 
@@ -44,6 +66,12 @@ export class PhoneSession extends DurableObject<Env> {
     const url = new URL(request.url);
     if (request.method === "POST" && url.pathname === "/mcp") {
       return this.handleMcp(await request.text());
+    }
+    if (request.method === "PUT" && url.pathname === "/snapshot") {
+      return this.putSnapshot(request);
+    }
+    if (request.method === "GET" && url.pathname === "/snapshot") {
+      return this.getSnapshot();
     }
     return new Response("not found", { status: 404 });
   }
@@ -72,6 +100,81 @@ export class PhoneSession extends DurableObject<Env> {
       waiter.reject(new Error("phone offline"));
     }
     if (ws.readyState === WebSocket.OPEN) ws.close(1000, "closed");
+  }
+
+  private putSnapshot(request: Request): Promise<Response> {
+    const format = request.headers.get("X-Snapshot-Format");
+    const declared = request.headers.get("content-length");
+    const contentLength = declared == null ? null : Number(declared);
+    const problem = checkSnapshotRequest(format, contentLength);
+    if (problem != null) {
+      return Promise.resolve(new Response(problem.message, { status: problem.status }));
+    }
+    return this.storeSnapshot(request, contentLength ?? 0, format ?? "");
+  }
+
+  private async storeSnapshot(request: Request, contentLength: number, format: string): Promise<Response> {
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    if (bytes.byteLength > MAX_SNAPSHOT_BYTES) {
+      return new Response("snapshot is larger than 20MB", { status: 413 });
+    }
+    if (bytes.byteLength !== contentLength) {
+      return new Response("content-length mismatch", { status: 400 });
+    }
+    const stored = saveSnapshot(this.chunkStore(), bytes, format, new Date().toISOString());
+    console.log(JSON.stringify({ event: "snapshot_stored", bytes: stored.bytes, format: stored.format }));
+    return Response.json({ stored: true, bytes: stored.bytes, format: stored.format });
+  }
+
+  private getSnapshot(): Response {
+    const stored = loadSnapshot(this.chunkStore());
+    if (stored == null) return new Response("no snapshot", { status: 404 });
+    const copy = new Uint8Array(stored.bytes);
+    return new Response(copy.buffer, {
+      status: 200,
+      headers: {
+        "content-type": "application/octet-stream",
+        "x-snapshot-format": stored.format || SNAPSHOT_FORMAT,
+      },
+    });
+  }
+
+  private chunkStore(): ChunkStore {
+    const sql = this.ctx.storage.sql;
+    return {
+      replace: (format, uploadedAt, chunks) => {
+        this.ctx.storage.transactionSync(() => {
+          sql.exec("DELETE FROM snapshot_chunk");
+          for (let idx = 0; idx < chunks.length; idx++) {
+            const chunk = chunks[idx] ?? new Uint8Array();
+            sql.exec("INSERT INTO snapshot_chunk (idx, bytes) VALUES (?, ?)", idx, chunkBuffer(chunk));
+          }
+          const byteLength = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+          sql.exec(
+            `INSERT INTO snapshot_meta (id, format, byte_length, uploaded_at)
+             VALUES (1, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               format = excluded.format,
+               byte_length = excluded.byte_length,
+               uploaded_at = excluded.uploaded_at`,
+            format,
+            byteLength,
+            uploadedAt,
+          );
+        });
+      },
+      load: () => {
+        const meta = sql.exec("SELECT format, uploaded_at FROM snapshot_meta WHERE id = 1").toArray();
+        const row = meta[0];
+        if (row == null) return null;
+        const chunks = sql.exec("SELECT idx, bytes FROM snapshot_chunk ORDER BY idx").toArray();
+        return {
+          format: String(row.format),
+          uploadedAt: String(row.uploaded_at),
+          chunks: chunks.map((chunk) => bytesOf(chunk.bytes)),
+        };
+      },
+    };
   }
 
   private acceptPhone(): Response {
@@ -180,6 +283,18 @@ export class PhoneSession extends DurableObject<Env> {
     }
     return null;
   }
+}
+
+function chunkBuffer(chunk: Uint8Array): ArrayBuffer {
+  if (chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength) {
+    return chunk.buffer as ArrayBuffer;
+  }
+  return chunk.slice().buffer;
+}
+
+function bytesOf(value: SqlStorageValue): Uint8Array {
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  throw new Error("snapshot chunk is not bytes");
 }
 
 function jsonResponse(body: string, status: number): Response {

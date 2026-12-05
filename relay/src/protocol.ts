@@ -1,10 +1,9 @@
 /**
  * JSON-RPC decisions for the relay.
  *
- * The phone is the only process that can run Cypher. The R2 object is
+ * The phone is the only process that can run Cypher. The stored snapshot is
  * AES-GCM ciphertext and this module never receives a key, so an offline
- * read cannot be answered from the snapshot. It returns the text
- * "phone offline".
+ * read cannot be answered from it. It returns the text "phone offline".
  */
 
 export const PHONE_OFFLINE = "phone offline";
