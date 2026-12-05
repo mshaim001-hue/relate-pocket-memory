@@ -4,6 +4,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val publishedCode = (findProperty("versionCode") as? String)?.toIntOrNull()?.takeIf { it > 0 }
+    ?: System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()?.takeIf { it > 0 }
+    ?: 1
+
 android {
     namespace = "dev.underdot.pocketmemory"
     compileSdk = 35
@@ -12,14 +16,26 @@ android {
         applicationId = "dev.underdot.pocketmemory"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = publishedCode
+        versionName = if (publishedCode == 1) "0.1.0" else "0.1.$publishedCode"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(

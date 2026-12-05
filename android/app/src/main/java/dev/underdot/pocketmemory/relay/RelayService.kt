@@ -7,28 +7,51 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import dev.underdot.pocketmemory.MainActivity
 import dev.underdot.pocketmemory.PocketApplication
-import dev.underdot.pocketmemory.R
+import java.io.File
+import java.util.concurrent.Executors
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
-/**
- * Keeps the phone socket open while the screen is off. The token is read from
- * encrypted preferences and is not placed in the notification or the intent.
- */
+/** Keeps the phone socket up. The token stays in encrypted prefs, never in the notification. */
 class RelayService : Service() {
     private val handler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val uploads = Executors.newSingleThreadExecutor()
     private var client: RelayClient? = null
-    private var foreground = false
-    private val retry = Runnable {
-        if (RelaySettingsStore(this).read().wanted) connectFromPrefs()
-    }
+    private var attempt = 0
+    private var linked = false
+    private var rush = false
+    private var uploadRetried = false
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private val retry = Runnable { connectFromPrefs() }
+    private val upload = Runnable { publishSnapshot() }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        val store = (application as PocketApplication).store
+        scope.launch {
+            store.updates.collect {
+                if (linked) scheduleUpload()
+            }
+        }
+        watchNetwork()
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_DISCONNECT) {
@@ -36,17 +59,25 @@ class RelayService : Service() {
             return START_NOT_STICKY
         }
         val settings = RelaySettingsStore(this).read()
-        if (!settings.wanted || settings.token.isBlank()) {
+        if (!settings.canReconnect()) {
             stopRelay()
             return START_NOT_STICKY
         }
-        promote("Connecting to the relay")
+        promote()
         connectFromPrefs()
         return START_STICKY
     }
 
     override fun onDestroy() {
-        handler.removeCallbacks(retry)
+        linked = false
+        handler.removeCallbacksAndMessages(null)
+        scope.cancel()
+        uploads.shutdownNow()
+        val callback = networkCallback
+        if (callback != null) {
+            runCatching { connectivity().unregisterNetworkCallback(callback) }
+        }
+        networkCallback = null
         client?.stop()
         client = null
         super.onDestroy()
@@ -54,12 +85,16 @@ class RelayService : Service() {
 
     private fun connectFromPrefs() {
         val settings = RelaySettingsStore(this).read()
-        if (!settings.wanted || settings.token.isBlank()) {
+        if (!settings.canReconnect()) {
             stopRelay()
             return
         }
+        val current = client
+        if (current != null && current.isConnected) return
+        promote()
         val store = (application as PocketApplication).store
-        val relay = client ?: RelayClient(store, onEvent = ::onEvent).also { client = it }
+        val relay = current ?: RelayClient(store) { event -> handler.post { onEvent(event) } }
+        client = relay
         relay.start(settings.url, settings.token)
     }
 
@@ -67,102 +102,175 @@ class RelayService : Service() {
         when (event) {
             RelayEvent.Connecting -> {
                 RelayCoordinator.update(RelayPhase.CONNECTING, "Connecting…")
-                promote("Connecting to the relay")
+                notify("Connecting", CHANNEL_ID, NOTIFICATION_ID)
             }
             RelayEvent.Connected -> {
+                linked = true
+                attempt = 0
+                rush = false
                 handler.removeCallbacks(retry)
                 RelayCoordinator.update(RelayPhase.CONNECTED, "Connected")
-                promote("Connected to the relay")
+                notify("Connected", CHANNEL_ID, NOTIFICATION_ID)
+                scheduleUpload()
             }
             is RelayEvent.Disconnected -> {
-                RelayCoordinator.update(RelayPhase.DISCONNECTED, event.detail)
-                if (RelaySettingsStore(this).read().wanted) {
+                linked = false
+                handler.removeCallbacks(upload)
+                val keep = runCatching { RelaySettingsStore(this).read().canReconnect() }.getOrDefault(false)
+                if (keep) {
+                    val delay = if (rush) {
+                        rush = false
+                        attempt = 0
+                        NETWORK_RETRY_MS
+                    } else {
+                        retryDelayMs(attempt).also { attempt += 1 }
+                    }
                     handler.removeCallbacks(retry)
-                    handler.postDelayed(retry, RETRY_MS)
+                    handler.postDelayed(retry, delay)
+                    RelayCoordinator.update(RelayPhase.CONNECTING, event.detail)
+                    notify("Connecting", CHANNEL_ID, NOTIFICATION_ID)
+                } else {
+                    RelayCoordinator.update(RelayPhase.DISCONNECTED, event.detail)
+                    notify("Offline", CHANNEL_ID, NOTIFICATION_ID)
                 }
             }
-            is RelayEvent.Quiet -> notifyQuiet(event.detail)
+            is RelayEvent.Quiet -> notify(event.detail, QUIET_CHANNEL_ID, QUIET_NOTIFICATION_ID)
         }
     }
 
-    private fun stopRelay() {
+    private fun scheduleUpload() {
+        uploadRetried = false
+        handler.removeCallbacks(upload)
+        handler.postDelayed(upload, UPLOAD_DELAY_MS)
+    }
+
+    private fun publishSnapshot() {
+        if (!linked) return
+        val relay = client ?: return
+        val settings = RelaySettingsStore(this).read()
+        if (!settings.canReconnect()) return
+        val store = (application as PocketApplication).store
+        val file = File(filesDir, "pocket.rl")
+        uploads.execute {
+            if (!linked) return@execute
+            val ok = runCatching {
+                relay.uploadSnapshot(
+                    settings.url,
+                    settings.token,
+                    store,
+                    file,
+                    DeviceSnapshotKey.getOrCreate(),
+                )
+            }.onFailure { error ->
+                Log.i(TAG, "Snapshot upload failed: ${error.message}")
+            }.isSuccess
+            if (ok) {
+                Log.i(TAG, "Snapshot uploaded")
+                return@execute
+            }
+            if (linked && !uploadRetried) {
+                uploadRetried = true
+                handler.postDelayed({ if (linked) publishSnapshot() }, UPLOAD_RETRY_MS)
+            }
+        }
+    }
+
+    private fun watchNetwork() {
+        if (networkCallback != null) return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                handler.post { onNetworkUp() }
+            }
+
+            override fun onLost(network: Network) {
+                handler.post { onNetworkLost() }
+            }
+        }
+        val registered = runCatching { connectivity().registerDefaultNetworkCallback(callback) }.isSuccess
+        if (registered) networkCallback = callback
+    }
+
+    private fun onNetworkUp() {
+        rush = true
+        if (!runCatching { RelaySettingsStore(this).read().canReconnect() }.getOrDefault(false)) return
+        if (linked && client?.isConnected == true) return
+        attempt = 0
         handler.removeCallbacks(retry)
+        handler.postDelayed(retry, NETWORK_RETRY_MS)
+    }
+
+    private fun onNetworkLost() {
+        rush = false
+        if (!linked) return
+        client?.drop()
+    }
+
+    private fun connectivity(): ConnectivityManager =
+        getSystemService(ConnectivityManager::class.java)
+
+    private fun stopRelay() {
+        linked = false
+        handler.removeCallbacks(retry)
+        handler.removeCallbacks(upload)
         client?.stop()
         client = null
         RelayCoordinator.update(RelayPhase.DISCONNECTED, "Not connected")
-        if (foreground) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            foreground = false
-        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun promote(text: String) {
-        ensureChannels()
-        val notification = ongoing(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(ONGOING_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+    private fun promote() {
+        val notification = notification("Connecting", CHANNEL_ID)
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
-            startForeground(ONGOING_ID, notification)
+            startForeground(NOTIFICATION_ID, notification)
         }
-        foreground = true
     }
 
-    private fun ongoing(text: String): Notification {
+    private fun notify(text: String, channelId: String, id: Int) {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(id, notification(text, channelId))
+    }
+
+    private fun notification(text: String, channelId: String): Notification {
+        val manager = getSystemService(NotificationManager::class.java)
+        if (manager.getNotificationChannel(CHANNEL_ID) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Relay", NotificationManager.IMPORTANCE_LOW),
+            )
+        }
+        if (manager.getNotificationChannel(QUIET_CHANNEL_ID) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(QUIET_CHANNEL_ID, "Auto-approved", NotificationManager.IMPORTANCE_MIN),
+            )
+        }
         val open = PendingIntent.getActivity(
             this,
             0,
             Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        return NotificationCompat.Builder(this, CHANNEL_ONGOING)
-            .setSmallIcon(R.drawable.ic_stat_relay)
+        return NotificationCompat.Builder(this, channelId)
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle("Pocket Memory")
             .setContentText(text)
             .setContentIntent(open)
-            .setOngoing(true)
+            .setOngoing(channelId == CHANNEL_ID)
             .setOnlyAlertOnce(true)
             .build()
     }
 
-    private fun notifyQuiet(text: String) {
-        ensureChannels()
-        val notification = NotificationCompat.Builder(this, CHANNEL_QUIET)
-            .setSmallIcon(R.drawable.ic_stat_relay)
-            .setContentTitle("Pocket Memory")
-            .setContentText(text)
-            .setSilent(true)
-            .build()
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(QUIET_ID, notification)
-    }
-
-    private fun ensureChannels() {
-        val manager = getSystemService(NotificationManager::class.java)
-        val ongoing = NotificationChannel(
-            CHANNEL_ONGOING,
-            "Relay connection",
-            NotificationManager.IMPORTANCE_LOW,
-        )
-        ongoing.description = "Shown while the phone is connected to the relay."
-        val quiet = NotificationChannel(
-            CHANNEL_QUIET,
-            "Auto-approved writes",
-            NotificationManager.IMPORTANCE_MIN,
-        )
-        quiet.description = "A quiet note when a saved rule applies a write."
-        quiet.setSound(null, null)
-        manager.createNotificationChannel(ongoing)
-        manager.createNotificationChannel(quiet)
-    }
-
     companion object {
-        const val ACTION_CONNECT = "dev.underdot.pocketmemory.relay.CONNECT"
-        const val ACTION_DISCONNECT = "dev.underdot.pocketmemory.relay.DISCONNECT"
-        private const val CHANNEL_ONGOING = "relay"
-        private const val CHANNEL_QUIET = "relay-quiet"
-        private const val ONGOING_ID = 41
-        private const val QUIET_ID = 42
-        private const val RETRY_MS = 10_000L
+        const val ACTION_CONNECT = "dev.underdot.pocketmemory.CONNECT"
+        const val ACTION_DISCONNECT = "dev.underdot.pocketmemory.DISCONNECT"
+        private const val CHANNEL_ID = "relay"
+        private const val QUIET_CHANNEL_ID = "relay-quiet"
+        private const val NOTIFICATION_ID = 41
+        private const val QUIET_NOTIFICATION_ID = 42
+        private const val UPLOAD_DELAY_MS = 1_500L
+        private const val UPLOAD_RETRY_MS = 30_000L
+        private const val NETWORK_RETRY_MS = 1_000L
+        private const val TAG = "PocketMemory"
     }
 }

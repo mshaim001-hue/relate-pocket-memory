@@ -50,7 +50,10 @@ class RelayClient(
             .build()
         val created = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                socket.set(webSocket)
+                if (socket.get() !== webSocket) {
+                    webSocket.close(1000, "replaced")
+                    return
+                }
                 webSocket.send("""{"type":"hello"}""")
                 onEvent(RelayEvent.Connected)
             }
@@ -72,21 +75,32 @@ class RelayClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (!socket.compareAndSet(webSocket, null)) return
-                if (!stopped.get()) onEvent(RelayEvent.Disconnected("Relay disconnected."))
+                finish(webSocket, "Relay disconnected.")
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (!socket.compareAndSet(webSocket, null)) return
-                if (!stopped.get()) onEvent(RelayEvent.Disconnected(t.message ?: "Relay connection failed."))
+                finish(webSocket, t.message ?: "Relay connection failed.")
             }
         })
         socket.set(created)
     }
 
+    /** Close the socket so a network change can reconnect without marking the session stopped. */
+    fun drop() {
+        val current = socket.getAndSet(null) ?: return
+        current.close(1000, "network")
+        if (!stopped.get()) onEvent(RelayEvent.Disconnected("Relay disconnected."))
+    }
+
     fun stop() {
         stopped.set(true)
         socket.getAndSet(null)?.close(1000, "stopped")
+    }
+
+    private fun finish(webSocket: WebSocket, message: String) {
+        if (socket.get() !== webSocket) return
+        if (!socket.compareAndSet(webSocket, null)) return
+        if (!stopped.get()) onEvent(RelayEvent.Disconnected(message))
     }
 
     private fun autoApprovedIds(): Set<String> =
