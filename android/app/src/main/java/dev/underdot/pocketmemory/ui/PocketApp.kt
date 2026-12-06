@@ -52,7 +52,11 @@ private val tabs = listOf(
 private val tabRoutes = tabs.map { it.route }.toSet()
 
 @Composable
-fun PocketApp(model: PocketViewModel = viewModel()) {
+fun PocketApp(
+    model: PocketViewModel = viewModel(),
+    openRoute: String? = null,
+    onRouteOpened: () -> Unit = {},
+) {
     val state by model.state.collectAsStateWithLifecycle()
     val nav = rememberNavController()
     val backStack by nav.currentBackStackEntryAsState()
@@ -66,6 +70,17 @@ fun PocketApp(model: PocketViewModel = viewModel()) {
         }
     }
 
+    LaunchedEffect(openRoute) {
+        val target = openRoute ?: return@LaunchedEffect
+        if (target in tabRoutes) {
+            nav.navigate(target) {
+                popUpTo(nav.graph.findStartDestination().id) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+        }
+        onRouteOpened()
+    }
     LaunchedEffect(state.message) {
         val text = state.message ?: return@LaunchedEffect
         snackbar.showSnackbar(text)
@@ -157,6 +172,16 @@ fun PocketApp(model: PocketViewModel = viewModel()) {
                     onAllow = model::approve,
                     onAlways = model::allowSimilar,
                     onReject = model::reject,
+                    onAuthAllow = model::allowAuth,
+                    onAuthReject = model::rejectAuth,
+                )
+            }
+            composable("agents") {
+                LaunchedEffect(Unit) { model.loadAgents() }
+                AgentsScreen(
+                    state = state,
+                    onBack = { nav.popBackStack() },
+                    onDisconnect = model::disconnectAgent,
                 )
             }
             composable("rules") { RulesScreen(state, model::revokeRule) }
@@ -169,6 +194,7 @@ fun PocketApp(model: PocketViewModel = viewModel()) {
                     onDisconnect = model::disconnectRelay,
                     onUpload = model::uploadSnapshot,
                     onToggleMcp = model::toggleMcp,
+                    onAgents = { nav.navigate("agents") { launchSingleTop = true } },
                 )
             }
         }

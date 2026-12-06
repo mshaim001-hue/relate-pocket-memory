@@ -30,7 +30,9 @@ Not verified here:
 
 - Loading `librelate_ffi.so` on an emulator or a phone, and running Cypher against `pocket.rl`.
 - The judge command. `make demo` prints a placeholder and exits. It does not start Relate or a web viewer yet.
-- Agent tokens, the change-journal nodes `(:Change)`, and LAN discovery.
+- The change-journal nodes `(:Change)` and LAN discovery.
+- The Android side of agent sign-in (the `auth_request` card, notification and Connected agents screen). The frame parsing and the waiting list are unit tested in `:mcp`. The Compose screens and the service compile and the existing layout tests pass, but they have not run on a device or emulator, and the new cards have no layout test.
+- Sign-in with Claude, Codex or MCP Inspector against a deployed relay. The relay's own tests drive the full flow against `wrangler dev` (see `relay/README.md`).
 - A phone or emulator actually dialing the relay. The Worker and the Android client are implemented. Offline `get_schema` and `read_cypher` return `phone offline` because the snapshot in the Durable Object is AES-GCM ciphertext and the Worker has no key. See `relay/README.md`.
 
 The debug APK workflow builds the native library and uploads the APK. That checks the compile and the 16 KB alignment. It does not boot Android.
@@ -38,6 +40,26 @@ The debug APK workflow builds the native library and uploads the APK. That check
 The phone has a Settings screen for the relay URL and the phone token. The token is stored with EncryptedSharedPreferences and is not logged. Connect opens a foreground service so the socket can stay up with the screen off. Queued `propose_write` calls show up on Approvals with Allow, Always allow, and Reject. Always allow stores a `(:Rule)` linked to the `(:Change)` that created it. A later write from the same agent with the same shape (operations, labels, relationship types; not the literal values) is applied and logged as `auto-approved`. DELETE and DETACH DELETE are never auto-approved. The Rules screen lists rules, the auto-approve count, and a one-tap revoke. The first launch seeds a demo graph when the store is empty.
 
 `GET /` on the relay is a public status page for judges. See `relay/README.md`.
+
+## Connect any agent: give it the address
+
+An agent that speaks MCP over HTTP needs one thing from you: the relay address with `/mcp` on the end, for example `https://pocket-memory-relay.<your-subdomain>.workers.dev/mcp`. There is no token to copy and no file to edit. The agent signs in by the MCP authorization standard (OAuth 2.1 with PKCE, dynamic client registration), and you confirm on the phone.
+
+You still add that address once to the agent's own list of connectors. That step is the agent's, not ours:
+
+- **Claude:** Settings, Connectors, **Add custom connector**, paste the address.
+- **Codex:** run `codex mcp add pocket-memory --url https://<relay-host>/mcp` in your terminal.
+- **MCP Inspector:** `npx @modelcontextprotocol/inspector`, transport Streamable HTTP, the same address, then **Open Auth Settings** and run the guided flow.
+
+What happens next:
+
+1. The agent opens a browser page that says **Confirm on your phone**. It has no password field.
+2. The phone shows a notification and a card on Approvals: "*name* asks for access". **Allow** or **Reject**. With no answer in 5 minutes the request expires.
+3. On Allow the browser returns to the agent, which now holds a token (1 hour, renewed by a 30-day refresh token).
+
+The token reads the graph and proposes changes. It cannot write: `propose_write` still waits for your Allow on Approvals, one write at a time. Settings, **Connected agents** lists each agent with the time it last called, and **Disconnect** ends that agent's access without touching the others.
+
+Kiro keeps using the long `CLIENT_TOKEN` as a bearer token. It has not been checked against OAuth for remote servers. `relay/README.md` has the deploy steps and the endpoint list.
 
 ## Build
 
@@ -68,7 +90,7 @@ make demo
 | `docs/PLAN.md` | Project plan |
 | `relay/` | Cloudflare Worker and Durable Object. The phone dials out; MCP clients use `POST /mcp`. Deploy steps are in `relay/README.md` |
 
-The MCP server binds to `0.0.0.0:8765` only after you tap **Start MCP**. This scaffold has no agent token. Do not expose that port on a network you do not trust. The approval screen is the write gate.
+The MCP server binds to `0.0.0.0:8765` only after you tap **Start MCP**. That local server has no sign-in. Do not expose that port on a network you do not trust. The approval screen is the write gate.
 
 ## License of upstream code
 

@@ -15,6 +15,11 @@ import androidx.core.app.NotificationCompat
 import dev.underdot.pocketmemory.MainActivity
 import dev.underdot.pocketmemory.PocketApplication
 import dev.underdot.pocketmemory.R
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * Keeps the phone socket open while the screen is off. The token is read from
@@ -24,11 +29,20 @@ class RelayService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var client: RelayClient? = null
     private var foreground = false
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val notifiedAuth = mutableMapOf<String, Int>()
     private val retry = Runnable {
         if (RelaySettingsStore(this).read().wanted) connectFromPrefs()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        scope.launch {
+            RelayCoordinator.auth.pending.collect { showAuthNotifications(it) }
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_DISCONNECT) {
@@ -49,6 +63,8 @@ class RelayService : Service() {
         handler.removeCallbacks(retry)
         client?.stop()
         client = null
+        RelayCoordinator.detachDecisionSink()
+        scope.cancel()
         super.onDestroy()
     }
 
@@ -59,7 +75,10 @@ class RelayService : Service() {
             return
         }
         val store = (application as PocketApplication).store
-        val relay = client ?: RelayClient(store, onEvent = ::onEvent).also { client = it }
+        val relay = client ?: RelayClient(store, onEvent = ::onEvent).also { created ->
+            client = created
+            RelayCoordinator.attachDecisionSink { id, allow -> created.sendAuthDecision(id, allow) }
+        }
         relay.start(settings.url, settings.token)
     }
 
@@ -82,6 +101,8 @@ class RelayService : Service() {
                 }
             }
             is RelayEvent.Quiet -> notifyQuiet(event.detail)
+            is RelayEvent.AuthAsked -> handler.post { RelayCoordinator.auth.add(event.request) }
+            is RelayEvent.AuthCancelled -> handler.post { RelayCoordinator.auth.remove(event.id) }
         }
     }
 
@@ -89,6 +110,7 @@ class RelayService : Service() {
         handler.removeCallbacks(retry)
         client?.stop()
         client = null
+        RelayCoordinator.detachDecisionSink()
         RelayCoordinator.update(RelayPhase.DISCONNECTED, "Not connected")
         if (foreground) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -137,6 +159,45 @@ class RelayService : Service() {
         manager.notify(QUIET_ID, notification)
     }
 
+    /**
+     * One notification per waiting sign-in. Tapping it opens Approvals. There
+     * are no buttons on it: a decision that gives an agent access should be
+     * made with the app open, not from the lock screen.
+     */
+    private fun showAuthNotifications(pending: List<AuthRequest>) {
+        val manager = getSystemService(NotificationManager::class.java)
+        val live = pending.map { it.id }.toSet()
+        notifiedAuth.keys.filter { it !in live }.toList().forEach { id ->
+            notifiedAuth.remove(id)?.let(manager::cancel)
+        }
+        for (request in pending) {
+            if (request.id in notifiedAuth) continue
+            ensureChannels()
+            val notificationId = AUTH_ID_BASE + (request.id.hashCode() and 0xFFFF)
+            notifiedAuth[request.id] = notificationId
+            val open = PendingIntent.getActivity(
+                this,
+                notificationId,
+                Intent(this, MainActivity::class.java)
+                    .putExtra(MainActivity.EXTRA_ROUTE, "approvals")
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val remaining = (request.deadlineMs - System.currentTimeMillis()).coerceAtLeast(1_000L)
+            val notification = NotificationCompat.Builder(this, CHANNEL_AUTH)
+                .setSmallIcon(R.drawable.ic_stat_relay)
+                .setContentTitle("${request.clientName} asks for access")
+                .setContentText("Open Approvals to allow or reject.")
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .setTimeoutAfter(remaining)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .build()
+            manager.notify(notificationId, notification)
+        }
+    }
+
     private fun ensureChannels() {
         val manager = getSystemService(NotificationManager::class.java)
         val ongoing = NotificationChannel(
@@ -152,6 +213,13 @@ class RelayService : Service() {
         )
         quiet.description = "A quiet note when a saved rule applies a write."
         quiet.setSound(null, null)
+        val auth = NotificationChannel(
+            CHANNEL_AUTH,
+            "Agent access requests",
+            NotificationManager.IMPORTANCE_HIGH,
+        )
+        auth.description = "An agent asks to connect and waits for your answer."
+        manager.createNotificationChannel(auth)
         manager.createNotificationChannel(ongoing)
         manager.createNotificationChannel(quiet)
     }
@@ -161,6 +229,8 @@ class RelayService : Service() {
         const val ACTION_DISCONNECT = "dev.underdot.pocketmemory.relay.DISCONNECT"
         private const val CHANNEL_ONGOING = "relay"
         private const val CHANNEL_QUIET = "relay-quiet"
+        private const val CHANNEL_AUTH = "relay-auth"
+        private const val AUTH_ID_BASE = 1000
         private const val ONGOING_ID = 41
         private const val QUIET_ID = 42
         private const val RETRY_MS = 10_000L

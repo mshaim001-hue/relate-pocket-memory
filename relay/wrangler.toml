@@ -13,7 +13,7 @@ required = ["PHONE_TOKEN", "CLIENT_TOKEN"]
 # Shown on the public status page. Set RELAY_COMMIT to `git rev-parse HEAD`
 # before deploy so judges see the commit that is running. It is not a secret.
 [vars]
-RELAY_VERSION = "0.2.0"
+RELAY_VERSION = "0.3.0"
 RELAY_COMMIT = "unstamped"
 
 [observability]
@@ -21,6 +21,13 @@ enabled = true
 
 [observability.traces]
 enabled = true
+
+# Used by @cloudflare/workers-oauth-provider for clients, grants, codes and tokens.
+# The binding name must be OAUTH_KV. There is no `id` on purpose: `wrangler deploy`
+# creates the namespace on the first deploy and keeps it linked. To use an existing
+# one, run `npx wrangler kv namespace create OAUTH_KV` and paste its id here.
+[[kv_namespaces]]
+binding = "OAUTH_KV"
 
 [[durable_objects.bindings]]
 name = "PHONE_SESSION"

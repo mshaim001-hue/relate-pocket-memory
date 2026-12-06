@@ -8,8 +8,33 @@ Two secrets, both Wrangler secrets, never committed:
 
 | Secret | Who sends it | Header |
 |---|---|---|
-| `PHONE_TOKEN` | the phone | `Authorization: Bearer …` on `/phone` and `/snapshot` |
-| `CLIENT_TOKEN` | an MCP client | `Authorization: Bearer …` on `POST /mcp` |
+| `PHONE_TOKEN` | the phone | `Authorization: Bearer …` on `/phone`, `/snapshot` and `/agents` |
+| `CLIENT_TOKEN` | an MCP client that has no OAuth | `Authorization: Bearer …` on `POST /mcp` |
+
+An agent that supports MCP authorization does not need `CLIENT_TOKEN`. It signs in with OAuth and the owner confirms on the phone. Both kinds of token reach the same `/mcp`.
+
+## Agent sign-in (OAuth)
+
+[`@cloudflare/workers-oauth-provider`](https://github.com/cloudflare/workers-oauth-provider) does the protocol. Its state is in the `OAUTH_KV` namespace. `src/oauth.ts` adds the parts that are specific to this relay.
+
+| Path | What it does |
+|---|---|
+| `POST /mcp` without a token | `401` with `WWW-Authenticate: Bearer … resource_metadata="https://<host>/.well-known/oauth-protected-resource/mcp"` |
+| `/.well-known/oauth-protected-resource` and `…/mcp` | Protected resource metadata (the bare path is an alias) |
+| `/.well-known/oauth-authorization-server` | Authorization server metadata |
+| `POST /register` | Dynamic client registration |
+| `GET /authorize` | No login form. Stores a request, sends `auth_request` to the phone, shows a "Confirm on your phone" page |
+| `POST /authorize/wait` | The page polls this. On Allow it issues the code once and answers with the redirect. On Reject or after 5 minutes the redirect carries `error=access_denied` |
+| `POST /token` | Code exchange (PKCE S256 only) and refresh. Access token 1 hour, refresh token 30 days, rotated on use |
+| `GET /agents`, `POST /agents/revoke` | Phone token only. List agents with their last call, and end one agent's grants |
+
+The resource URL is built from the address the Worker is reached on, so there is nothing to configure after the first deploy.
+
+Phone frames added for this: the relay sends `{"type":"auth_request","id","clientName","clientDomain","redirectHost","redirectIsLoopback","expiresInMs"}` and `{"type":"auth_cancel","id"}`. The phone answers `{"type":"auth_decision","id","decision":"allow"|"deny"}`. A request made while the phone is offline is sent when it reconnects, if it has not expired. At most 5 requests wait at once, so a stranger who registers a client cannot flood the phone.
+
+A token cannot write. The only tools behind `/mcp` are `get_schema`, `read_cypher` and `propose_write`, and the phone still asks before a proposal runs.
+
+`AUTH_REQUEST_TTL_SECONDS` shortens the 5 minutes. Only the tests set it.
 
 ## Offline reads are not answered from the snapshot
 
@@ -33,7 +58,7 @@ npm ci
 npx wrangler login
 ```
 
-Edit `account_id` in `wrangler.toml`. Replace `REPLACE_WITH_ACCOUNT_ID` with the account from `npx wrangler whoami`, or delete the line to use the account selected at login.
+Edit `account_id` in `wrangler.toml`. `wrangler deploy` also creates the `OAUTH_KV` namespace on the first deploy (the binding has no `id`). To use an existing namespace, run `npx wrangler kv namespace create OAUTH_KV` and put its id in `wrangler.toml`. Replace `REPLACE_WITH_ACCOUNT_ID` with the account from `npx wrangler whoami`, or delete the line to use the account selected at login.
 
 Deploy the Worker first. `wrangler secret put` updates an existing Worker: when stdin is not a terminal it reads the secret from the pipe, then publishes it. Generate both values on that machine. Do not paste them into a chat or commit them.
 
@@ -43,7 +68,7 @@ openssl rand -hex 32 | npx wrangler secret put PHONE_TOKEN
 openssl rand -hex 32 | npx wrangler secret put CLIENT_TOKEN
 ```
 
-Until both secrets exist, `/mcp`, `/phone`, and `/snapshot` are rejected. `GET /` and `GET /status` stay public. The deploy prints the `*.workers.dev` URL. The phone connects to `wss://<that-host>/phone` with `PHONE_TOKEN`. MCP clients POST to `https://<that-host>/mcp` with `CLIENT_TOKEN`.
+Until both secrets exist, `/mcp`, `/phone`, and `/snapshot` are rejected. `GET /` and `GET /status` stay public. The deploy prints the `*.workers.dev` URL. The phone connects to `wss://<that-host>/phone` with `PHONE_TOKEN`. MCP clients use `https://<that-host>/mcp`: an OAuth agent signs in, and one that was set up with a token sends `CLIENT_TOKEN`.
 
 Before deploying, set `RELAY_COMMIT` in `wrangler.toml` to the output of `git rev-parse HEAD` if the public status page should show that commit. `RELAY_VERSION` is already set. Neither value is a secret.
 
@@ -67,3 +92,7 @@ One phone at a time. A new socket replaces the previous one. The Durable Object 
 npm test
 npm run typecheck
 ```
+
+`test/oauth.e2e.test.ts` starts `wrangler dev` on a free port with local KV and Durable Object storage, and plays both sides: an agent (register, authorize, token, `/mcp`, refresh) and a phone over the WebSocket (allow, deny, no answer, late connection). It also covers revoking one agent, the old `CLIENT_TOKEN`, and a hostile client name. It needs the `workerd` binary that `npm ci` installs.
+
+To try the real flow by hand: `npx wrangler dev`, then `npx @modelcontextprotocol/inspector`, Streamable HTTP, `http://localhost:8787/mcp`, and connect the phone to the same relay.

@@ -21,6 +21,8 @@ sealed interface RelayEvent {
     data object Connected : RelayEvent
     data class Disconnected(val detail: String) : RelayEvent
     data class Quiet(val detail: String) : RelayEvent
+    data class AuthAsked(val request: AuthRequest) : RelayEvent
+    data class AuthCancelled(val id: String) : RelayEvent
 }
 
 /**
@@ -56,6 +58,17 @@ class RelayClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                when (val auth = parseAuthFrame(text, System.currentTimeMillis())) {
+                    is AuthFrame.Request -> {
+                        onEvent(RelayEvent.AuthAsked(auth.request))
+                        return
+                    }
+                    is AuthFrame.Cancel -> {
+                        onEvent(RelayEvent.AuthCancelled(auth.id))
+                        return
+                    }
+                    null -> Unit
+                }
                 val before = autoApprovedIds()
                 val reply = session.onMessage(text) ?: return
                 webSocket.send(reply)
@@ -82,6 +95,35 @@ class RelayClient(
             }
         })
         socket.set(created)
+    }
+
+    /** Answers a sign-in request. False if the socket is down; the relay keeps the request until it expires. */
+    fun sendAuthDecision(id: String, allow: Boolean): Boolean =
+        !stopped.get() && socket.get()?.send(encodeAuthDecision(id, allow)) == true
+
+    /** Agents that hold access. Needs the phone token. Run off the main thread. */
+    fun fetchAgents(baseUrl: String, phoneToken: String): List<ConnectedAgent> {
+        val request = Request.Builder()
+            .url(agentsUrl(baseUrl))
+            .header("Authorization", "Bearer $phoneToken")
+            .get()
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) error("Could not load agents (${response.code}).")
+            return parseAgents(response.body?.string().orEmpty())
+        }
+    }
+
+    /** Ends every grant of one agent. The agent must ask again, and you answer again. */
+    fun revokeAgent(baseUrl: String, phoneToken: String, clientId: String) {
+        val request = Request.Builder()
+            .url(agentsRevokeUrl(baseUrl))
+            .header("Authorization", "Bearer $phoneToken")
+            .post(revokeBody(clientId).toRequestBody("application/json".toMediaType()))
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) error("Could not disconnect (${response.code}).")
+        }
     }
 
     fun stop() {

@@ -16,6 +16,8 @@ import dev.underdot.pocketmemory.data.Provenance
 import dev.underdot.pocketmemory.data.StatementKind
 import dev.underdot.pocketmemory.data.WriteProposal
 import dev.underdot.pocketmemory.mcp.McpServer
+import dev.underdot.pocketmemory.relay.AuthRequest
+import dev.underdot.pocketmemory.relay.ConnectedAgent
 import dev.underdot.pocketmemory.relay.DeviceSnapshotKey
 import dev.underdot.pocketmemory.relay.RelayClient
 import dev.underdot.pocketmemory.relay.RelayCoordinator
@@ -23,6 +25,7 @@ import dev.underdot.pocketmemory.relay.RelayPhase
 import dev.underdot.pocketmemory.relay.RelayService
 import dev.underdot.pocketmemory.relay.RelaySettingsStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,6 +53,9 @@ data class PocketUiState(
     val relayPhase: RelayPhase = RelayPhase.DISCONNECTED,
     val relayDetail: String = "Not connected",
     val rules: List<ApprovalRule> = emptyList(),
+    val authRequests: List<AuthRequest> = emptyList(),
+    val agents: List<ConnectedAgent> = emptyList(),
+    val agentsLoading: Boolean = false,
     val message: String? = null,
     val notice: String? = null,
     val editLabel: String = "Post",
@@ -84,6 +90,17 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
                         relayConnected = link.phase == RelayPhase.CONNECTED,
                     )
                 }
+            }
+        }
+        viewModelScope.launch {
+            RelayCoordinator.auth.pending.collect { waiting ->
+                _state.update { it.copy(authRequests = waiting) }
+            }
+        }
+        viewModelScope.launch {
+            while (true) {
+                delay(1_000)
+                RelayCoordinator.auth.prune()
             }
         }
         reload()
@@ -255,6 +272,56 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
                 editLabel = node.labels.firstOrNull() ?: "Node",
                 editName = node.properties["name"].orEmpty(),
             )
+        }
+    }
+
+    fun allowAuth(id: String) = answerAuth(id, allow = true)
+    fun rejectAuth(id: String) = answerAuth(id, allow = false)
+
+    private fun answerAuth(id: String, allow: Boolean) {
+        val sent = RelayCoordinator.decideAuth(id, allow)
+        _state.update {
+            it.copy(
+                message = when {
+                    !sent -> "Not connected to the relay. Connect, then answer again."
+                    allow -> "Agent allowed."
+                    else -> "Agent rejected."
+                },
+            )
+        }
+    }
+
+    /** Reads the agent list from the relay with the phone token. */
+    fun loadAgents() {
+        val url = _state.value.relayUrl.trim()
+        val token = _state.value.relayToken
+        if (url.isEmpty() || token.isEmpty()) {
+            _state.update { it.copy(message = "Add the relay and token first.") }
+            return
+        }
+        _state.update { it.copy(agentsLoading = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val loaded = runCatching { RelayClient(store).fetchAgents(url, token) }
+            _state.update {
+                it.copy(
+                    agentsLoading = false,
+                    agents = loaded.getOrDefault(it.agents),
+                    message = loaded.exceptionOrNull()?.message ?: it.message,
+                )
+            }
+        }
+    }
+
+    /** Ends that agent's access. It has to ask again and you answer again. */
+    fun disconnectAgent(clientId: String) {
+        val url = _state.value.relayUrl.trim()
+        val token = _state.value.relayToken
+        viewModelScope.launch(Dispatchers.IO) {
+            val done = runCatching { RelayClient(store).revokeAgent(url, token, clientId) }
+            _state.update {
+                it.copy(message = done.fold(onSuccess = { "Disconnected." }, onFailure = { err -> err.message }))
+            }
+            if (done.isSuccess) loadAgents()
         }
     }
 
@@ -438,6 +505,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     }
 }
 
-fun PocketUiState.pendingCount(): Int = proposals.count { it.status == ProposalStatus.PENDING }
+fun PocketUiState.pendingCount(): Int =
+    proposals.count { it.status == ProposalStatus.PENDING } + authRequests.size
 
 private enum class Decision { ALLOW, ALWAYS, REJECT }

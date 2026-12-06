@@ -8,7 +8,24 @@ import {
   queuedWriteResult,
   rpcId,
 } from "./protocol";
-import { encodeRpc, encodeWelcome, parsePhoneMessage } from "./phone";
+import { AGENT_HEADER, MAX_AGENT_ID_LENGTH } from "./agents";
+import {
+  type AuthStatus,
+  AUTH_REQUEST_KEEP_MS,
+  MAX_PENDING_AUTH_REQUESTS,
+  authRequestTtlMs,
+  effectiveStatus,
+  isAuthStatus,
+  isRequestId,
+  newRequestId,
+} from "./authRequests";
+import {
+  encodeAuthCancel,
+  encodeAuthRequest,
+  encodeRpc,
+  encodeWelcome,
+  parsePhoneMessage,
+} from "./phone";
 import {
   MAX_SNAPSHOT_BYTES,
   SNAPSHOT_FORMAT,
@@ -56,6 +73,25 @@ export class PhoneSession extends DurableObject<Env> {
           bytes BLOB NOT NULL
         )
       `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS auth_request (
+          id TEXT PRIMARY KEY,
+          client_name TEXT NOT NULL,
+          client_domain TEXT,
+          redirect_host TEXT NOT NULL,
+          redirect_loopback INTEGER NOT NULL,
+          oauth_request TEXT NOT NULL,
+          status TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL
+        )
+      `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS agent_usage (
+          client_id TEXT PRIMARY KEY,
+          last_used_at INTEGER NOT NULL
+        )
+      `);
     });
   }
 
@@ -68,7 +104,19 @@ export class PhoneSession extends DurableObject<Env> {
       return this.sessionStatus();
     }
     if (request.method === "POST" && url.pathname === "/mcp") {
-      return this.handleMcp(await request.text());
+      return this.handleMcp(await request.text(), request.headers.get(AGENT_HEADER));
+    }
+    if (request.method === "POST" && url.pathname === "/auth/create") {
+      return this.createAuthRequest(request);
+    }
+    if (request.method === "POST" && url.pathname === "/auth/poll") {
+      return this.pollAuthRequest(request);
+    }
+    if (request.method === "GET" && url.pathname === "/agent-usage") {
+      return this.agentUsage();
+    }
+    if (request.method === "POST" && url.pathname === "/agent-usage/forget") {
+      return this.forgetAgent(request);
     }
     if (request.method === "PUT" && url.pathname === "/snapshot") {
       return this.putSnapshot(request);
@@ -84,6 +132,10 @@ export class PhoneSession extends DurableObject<Env> {
     const parsed = parsePhoneMessage(text);
     if (parsed.type === "hello") {
       this.flush(ws);
+      return;
+    }
+    if (parsed.type === "auth_decision") {
+      this.decideAuth(ws, parsed.id, parsed.allow);
       return;
     }
     if (parsed.type !== "rpc_result") return;
@@ -194,7 +246,15 @@ export class PhoneSession extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  private handleMcp(body: string): Response | Promise<Response> {
+  private handleMcp(body: string, agentClientId: string | null): Response | Promise<Response> {
+    if (agentClientId != null && agentClientId.length > 0 && agentClientId.length <= MAX_AGENT_ID_LENGTH) {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO agent_usage (client_id, last_used_at) VALUES (?, ?)
+         ON CONFLICT(client_id) DO UPDATE SET last_used_at = excluded.last_used_at`,
+        agentClientId,
+        Date.now(),
+      );
+    }
     const kind = classifyRpc(body);
     const online = this.phoneSocket() != null;
     const action = decide(online, kind);
@@ -273,6 +333,204 @@ export class PhoneSession extends DurableObject<Env> {
       ws.send(encodeRpc(id, body));
     }
     console.log(JSON.stringify({ event: "flushed", count: rows.length }));
+    this.sendPendingAuth(ws);
+  }
+
+  /**
+   * Stores a sign-in request and shows it on the phone if the phone is online.
+   * A phone that is offline gets it from `flush` when it reconnects, as long
+   * as the request has not expired.
+   */
+  private async createAuthRequest(request: Request): Promise<Response> {
+    const input = asRecord(await request.json().catch(() => null));
+    const client = asRecord(input?.client);
+    const oauthRequest = asRecord(input?.authRequest);
+    if (
+      client == null ||
+      oauthRequest == null ||
+      typeof client.clientName !== "string" ||
+      typeof client.redirectHost !== "string" ||
+      typeof client.redirectIsLoopback !== "boolean"
+    ) {
+      return new Response("bad request", { status: 400 });
+    }
+    const now = Date.now();
+    this.expireAuthRows(now);
+    this.pruneAuthRows(now);
+    if (this.pendingAuthCount() >= MAX_PENDING_AUTH_REQUESTS) {
+      return Response.json({ error: "too_many_pending" }, { status: 429 });
+    }
+    const id = newRequestId();
+    const ttl = authRequestTtlMs(this.env.AUTH_REQUEST_TTL_SECONDS);
+    const clientDomain = typeof client.clientDomain === "string" ? client.clientDomain : null;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO auth_request
+         (id, client_name, client_domain, redirect_host, redirect_loopback, oauth_request, status, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      id,
+      client.clientName.slice(0, 200),
+      clientDomain,
+      client.redirectHost.slice(0, 300),
+      client.redirectIsLoopback ? 1 : 0,
+      JSON.stringify(oauthRequest),
+      now,
+      now + ttl,
+    );
+    await this.armAuthAlarm();
+    const phone = this.phoneSocket();
+    phone?.send(
+      encodeAuthRequest({
+        id,
+        clientName: client.clientName.slice(0, 200),
+        clientDomain,
+        redirectHost: client.redirectHost.slice(0, 300),
+        redirectIsLoopback: client.redirectIsLoopback,
+        expiresInMs: ttl,
+      }),
+    );
+    console.log(JSON.stringify({ event: "auth_requested", phoneOnline: phone != null }));
+    return Response.json({ id, expiresInMs: ttl });
+  }
+
+  /**
+   * One poll from the browser's wait page. An approved request is handed out
+   * once, then it becomes `consumed`, so an authorization code is issued once.
+   */
+  private async pollAuthRequest(request: Request): Promise<Response> {
+    const input = asRecord(await request.json().catch(() => null));
+    const id = input?.id;
+    if (!isRequestId(id)) return Response.json({ status: "unknown" });
+    const now = Date.now();
+    this.expireAuthRows(now);
+    const row = this.authRow(id);
+    if (row == null) return Response.json({ status: "unknown" });
+    const status = effectiveStatus({ status: row.status, expiresAt: row.expiresAt }, now);
+    if (status === "approved") {
+      this.ctx.storage.sql.exec("UPDATE auth_request SET status = 'consumed' WHERE id = ?", id);
+    }
+    const handsOver = status === "approved" || status === "denied" || status === "expired";
+    return Response.json({
+      status,
+      authRequest: handsOver ? JSON.parse(row.oauthRequest) : undefined,
+    });
+  }
+
+  /** The phone answered. A late or repeated answer only makes the phone drop its card. */
+  private decideAuth(ws: WebSocket, id: string, allow: boolean): void {
+    const now = Date.now();
+    const row = isRequestId(id) ? this.authRow(id) : null;
+    if (row == null || row.status !== "pending" || row.expiresAt <= now) {
+      ws.send(encodeAuthCancel(id));
+      return;
+    }
+    this.ctx.storage.sql.exec(
+      "UPDATE auth_request SET status = ? WHERE id = ? AND status = 'pending'",
+      allow ? "approved" : "denied",
+      id,
+    );
+    console.log(JSON.stringify({ event: "auth_decided", allow }));
+  }
+
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    this.expireAuthRows(now);
+    this.pruneAuthRows(now);
+    await this.armAuthAlarm();
+  }
+
+  private authRow(id: string): AuthRowRecord | null {
+    const rows = this.ctx.storage.sql
+      .exec(
+        `SELECT id, client_name, client_domain, redirect_host, redirect_loopback,
+                oauth_request, status, expires_at
+         FROM auth_request WHERE id = ?`,
+        id,
+      )
+      .toArray();
+    const row = rows[0];
+    if (row == null || !isAuthStatus(row.status)) return null;
+    return {
+      id: String(row.id),
+      clientName: String(row.client_name),
+      clientDomain: row.client_domain == null ? null : String(row.client_domain),
+      redirectHost: String(row.redirect_host),
+      redirectIsLoopback: Number(row.redirect_loopback) === 1,
+      oauthRequest: String(row.oauth_request),
+      status: row.status,
+      expiresAt: Number(row.expires_at),
+    };
+  }
+
+  private pendingAuthCount(): number {
+    const row = this.ctx.storage.sql
+      .exec("SELECT COUNT(*) AS n FROM auth_request WHERE status = 'pending'")
+      .one();
+    return Number(row.n);
+  }
+
+  /** Marks late pending rows expired and tells the phone to drop their cards. */
+  private expireAuthRows(now: number): void {
+    const late = this.ctx.storage.sql
+      .exec("SELECT id FROM auth_request WHERE status = 'pending' AND expires_at <= ?", now)
+      .toArray();
+    if (late.length === 0) return;
+    const phone = this.phoneSocket();
+    for (const row of late) {
+      const id = String(row.id);
+      this.ctx.storage.sql.exec("UPDATE auth_request SET status = 'expired' WHERE id = ?", id);
+      phone?.send(encodeAuthCancel(id));
+    }
+    console.log(JSON.stringify({ event: "auth_expired", count: late.length }));
+  }
+
+  private pruneAuthRows(now: number): void {
+    this.ctx.storage.sql.exec(
+      "DELETE FROM auth_request WHERE status != 'pending' AND expires_at < ?",
+      now - AUTH_REQUEST_KEEP_MS,
+    );
+  }
+
+  private async armAuthAlarm(): Promise<void> {
+    const row = this.ctx.storage.sql
+      .exec("SELECT MIN(expires_at) AS next FROM auth_request WHERE status = 'pending'")
+      .one();
+    if (row.next == null) return;
+    await this.ctx.storage.setAlarm(Math.max(Number(row.next), Date.now() + 1));
+  }
+
+  private sendPendingAuth(ws: WebSocket): void {
+    const now = Date.now();
+    const rows = this.ctx.storage.sql
+      .exec("SELECT id FROM auth_request WHERE status = 'pending' AND expires_at > ? ORDER BY created_at", now)
+      .toArray();
+    for (const entry of rows) {
+      const row = this.authRow(String(entry.id));
+      if (row == null) continue;
+      ws.send(
+        encodeAuthRequest({
+          id: row.id,
+          clientName: row.clientName,
+          clientDomain: row.clientDomain,
+          redirectHost: row.redirectHost,
+          redirectIsLoopback: row.redirectIsLoopback,
+          expiresInMs: row.expiresAt - now,
+        }),
+      );
+    }
+  }
+
+  private agentUsage(): Response {
+    const rows = this.ctx.storage.sql.exec("SELECT client_id, last_used_at FROM agent_usage").toArray();
+    return Response.json({
+      usage: rows.map((row) => ({ clientId: String(row.client_id), lastUsedAt: Number(row.last_used_at) })),
+    });
+  }
+
+  private async forgetAgent(request: Request): Promise<Response> {
+    const input = asRecord(await request.json().catch(() => null));
+    if (typeof input?.clientId !== "string") return new Response("bad request", { status: 400 });
+    this.ctx.storage.sql.exec("DELETE FROM agent_usage WHERE client_id = ?", input.clientId);
+    return Response.json({ forgotten: true });
   }
 
   /** Public facts only: no queue bodies, no ciphertext, no tokens. */
@@ -304,6 +562,20 @@ export class PhoneSession extends DurableObject<Env> {
   }
 }
 
+interface AuthRowRecord {
+  id: string;
+  clientName: string;
+  clientDomain: string | null;
+  redirectHost: string;
+  redirectIsLoopback: boolean;
+  oauthRequest: string;
+  status: AuthStatus;
+  expiresAt: number;
+}
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (value == null || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+}
 function chunkBuffer(chunk: Uint8Array): ArrayBuffer {
   if (chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength) {
     return chunk.buffer as ArrayBuffer;

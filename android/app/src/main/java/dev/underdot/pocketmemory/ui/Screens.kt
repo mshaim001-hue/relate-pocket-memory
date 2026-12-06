@@ -44,6 +44,8 @@ import androidx.compose.ui.unit.dp
 import dev.underdot.pocketmemory.data.ApprovalRule
 import dev.underdot.pocketmemory.data.ProposalStatus
 import dev.underdot.pocketmemory.data.WriteProposal
+import dev.underdot.pocketmemory.relay.AuthRequest
+import dev.underdot.pocketmemory.relay.ConnectedAgent
 import dev.underdot.pocketmemory.relay.RelayPhase
 
 @Composable
@@ -187,17 +189,26 @@ internal fun ApprovalsScreen(
     onAllow: (String) -> Unit,
     onAlways: (String) -> Unit,
     onReject: (String) -> Unit,
+    onAuthAllow: (String) -> Unit = {},
+    onAuthReject: (String) -> Unit = {},
 ) {
     val pending = state.proposals.filter { it.status == ProposalStatus.PENDING }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)) {
         Text("Approvals", style = MaterialTheme.typography.titleLarge, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-        if (pending.isEmpty()) {
+        if (pending.isEmpty() && state.authRequests.isEmpty()) {
             Text("None.", modifier = Modifier.padding(top = 12.dp))
         }
         LazyColumn(
             Modifier.weight(1f).padding(top = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            items(state.authRequests, key = { "auth-${it.id}" }) { request ->
+                AuthRequestCard(
+                    request,
+                    onAllow = { onAuthAllow(request.id) },
+                    onReject = { onAuthReject(request.id) },
+                )
+            }
             items(pending, key = { it.id }) { proposal ->
                 ProposalCard(
                     proposal,
@@ -206,6 +217,53 @@ internal fun ApprovalsScreen(
                     onReject = { onReject(proposal.id) },
                 )
             }
+        }
+    }
+}
+
+/** An agent asks to connect. Allow gives it read access and the right to propose writes, never to write. */
+@Composable
+internal fun AuthRequestCard(
+    request: AuthRequest,
+    onAllow: () -> Unit,
+    onReject: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LabelBadge("Agent", Modifier.size(32.dp))
+                OneLine("${request.clientName} asks for access", style = MaterialTheme.typography.titleMedium)
+            }
+            Text(
+                "It can read your graph and propose changes. Every change still waits for your Allow.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            if (request.redirectHost.isNotBlank()) {
+                OneLine(
+                    "Sign-in returns to ${request.redirectHost}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (request.redirectIsLoopback) {
+                Text(
+                    "This is an app on your computer. Allow only if you just started it.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            Button(onClick = onAllow, modifier = Modifier.fillMaxWidth()) {
+                OneLine("Allow", style = MaterialTheme.typography.labelLarge)
+            }
+            TextButton(
+                onClick = onReject,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            ) { OneLine("Reject", style = MaterialTheme.typography.labelLarge) }
         }
     }
 }
@@ -321,6 +379,7 @@ internal fun SettingsScreen(
     onDisconnect: () -> Unit,
     onUpload: () -> Unit,
     onToggleMcp: () -> Unit,
+    onAgents: () -> Unit = {},
 ) {
     var menu by remember { mutableStateOf(false) }
     val connected = state.relayPhase != RelayPhase.DISCONNECTED
@@ -389,5 +448,71 @@ internal fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
             ) { OneLine("Connect", style = MaterialTheme.typography.labelLarge) }
         }
+        OutlinedButton(
+            onClick = onAgents,
+            enabled = state.relayToken.isNotBlank(),
+            modifier = Modifier.fillMaxWidth(),
+        ) { OneLine("Connected agents", style = MaterialTheme.typography.labelLarge) }
+    }
+}
+
+@Composable
+internal fun AgentsScreen(
+    state: PocketUiState,
+    onBack: () -> Unit,
+    onDisconnect: (String) -> Unit,
+    nowMs: Long = System.currentTimeMillis(),
+) {
+    Column(Modifier.fillMaxSize().padding(bottom = 12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
+            OneLine("Connected agents", style = MaterialTheme.typography.titleLarge)
+        }
+        if (state.agents.isEmpty()) {
+            Text(
+                if (state.agentsLoading) "Loading…" else "None.",
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            )
+        }
+        LazyColumn(
+            Modifier.weight(1f).padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(state.agents, key = { it.clientId }) { agent ->
+                AgentCard(agent, nowMs, onDisconnect = { onDisconnect(agent.clientId) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun AgentCard(agent: ConnectedAgent, nowMs: Long, onDisconnect: () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            OneLine(agent.name, style = MaterialTheme.typography.titleMedium)
+            OneLine(
+                agent.lastUsedAtMs?.let { "Last used ${ago(nowMs - it)}" } ?: "Not used yet",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedButton(onClick = onDisconnect, modifier = Modifier.fillMaxWidth()) {
+                OneLine("Disconnect", style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    }
+}
+
+/** "just now", "5 min ago", "3 h ago", "2 d ago". */
+internal fun ago(elapsedMs: Long): String {
+    val minutes = (elapsedMs / 60_000L).coerceAtLeast(0L)
+    return when {
+        minutes < 1 -> "just now"
+        minutes < 60 -> "$minutes min ago"
+        minutes < 60 * 24 -> "${minutes / 60} h ago"
+        else -> "${minutes / (60 * 24)} d ago"
     }
 }
