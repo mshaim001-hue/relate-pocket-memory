@@ -10,7 +10,10 @@ data class SavedRelay(
     val url: String,
     val token: String,
     val wanted: Boolean,
-)
+) {
+    /** True after the owner connected and left a token. Disconnect clears [wanted]. */
+    fun canReconnect(): Boolean = token.isNotBlank() && url.isNotBlank() && wanted
+}
 
 /**
  * Relay URL and phone token. The token is stored with EncryptedSharedPreferences

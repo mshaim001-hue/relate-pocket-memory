@@ -183,11 +183,50 @@ class InMemoryGraphStore : GraphStore {
             ),
         )
         if (remember) {
-            val rule = insertRule(current.properties["agent"].orEmpty(), shape.canonical(), now)
+            val agent = current.properties["agent"].orEmpty()
+            val canonical = shape.canonical()
+            val rule = insertRule(agent, canonical, now)
             link(rule.id, Provenance.CREATED_FROM, id)
+            applyPendingMatches(rule.id, agent, canonical, exceptId = id)
         }
         touch()
         proposal(id)
+    }
+
+    /** Apply older and newer pending writes that already share the new rule's shape. */
+    private fun applyPendingMatches(ruleId: String, agent: String, canonical: String, exceptId: String) {
+        val pending = nodes.values
+            .filter { node ->
+                node.id != exceptId &&
+                    Provenance.CHANGE in node.labels &&
+                    ProposalStatus.parse(node.properties["status"].orEmpty()) == ProposalStatus.PENDING &&
+                    matchesRule(
+                        node.properties["agent"].orEmpty(),
+                        node.properties["statement"].orEmpty(),
+                        node.properties["shape"].orEmpty(),
+                        agent,
+                        canonical,
+                    )
+            }
+            .sortedWith(compareBy({ it.properties["createdAt"].orEmpty() }, { it.id }))
+        val now = Instant.now().toString()
+        for (node in pending) {
+            nodes[node.id] = node.copy(
+                properties = node.properties + mapOf(
+                    "status" to ProposalStatus.AUTO_APPROVED.wire(),
+                    "decidedAt" to now,
+                    "error" to Provenance.STUB_NOTE,
+                    "ruleId" to ruleId,
+                ),
+            )
+            link(node.id, Provenance.APPROVED_BY, ruleId)
+        }
+    }
+
+    private fun matchesRule(agent: String, statement: String, storedShape: String, ruleAgent: String, canonical: String): Boolean {
+        if (agent != ruleAgent) return false
+        val computed = runCatching { shapeOf(statement).canonical() }.getOrNull()
+        return computed == canonical || (computed == null && storedShape == canonical)
     }
 
     private fun shapeOf(statement: String): WriteShape {

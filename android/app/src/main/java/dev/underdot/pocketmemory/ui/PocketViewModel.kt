@@ -78,6 +78,10 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     init {
         val saved = settings.read()
         _state.update { it.copy(relayUrl = saved.url, relayToken = saved.token) }
+        if (saved.canReconnect() && RelayCoordinator.state.value.phase == RelayPhase.DISCONNECTED) {
+            _state.update { it.copy(relayPhase = RelayPhase.CONNECTING, relayDetail = "Connecting…") }
+            runCatching { startRelay() }
+        }
         viewModelScope.launch {
             store.updates.collect { reload() }
         }
@@ -363,6 +367,10 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         _state.update { it.copy(relayUrl = url, relayPhase = RelayPhase.CONNECTING, relayDetail = "Connecting…") }
+        startRelay()
+    }
+
+    private fun startRelay() {
         val app = getApplication<Application>()
         ContextCompat.startForegroundService(
             app,

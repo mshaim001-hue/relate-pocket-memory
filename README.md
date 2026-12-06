@@ -92,6 +92,10 @@ cd android && ./gradlew :mcp:test assembleDebug
 
 The debug APK is `android/app/build/outputs/apk/debug/app-debug.apk`. GitHub Actions (`.github/workflows/debug-apk.yml`) runs the same native build and uploads that APK as `pocket-memory-debug-apk`.
 
+Every debug build is signed with the committed keystore `android/app/debug.keystore` (alias `androiddebugkey`, store and key password `android`). CI sets `versionCode` from `GITHUB_RUN_NUMBER`, so a later APK installs over the previous one and keeps the on-phone graph. The signing certificate SHA-256 is `B8:C2:BD:4E:C6:6C:41:D7:D6:05:74:93:32:63:3C:DF:BC:9D:41:96:D9:AA:D6:96:94:AB:FF:FB:78:A5:66:C1`.
+
+Once a relay URL and phone token are saved, the app connects on launch, after reboot, and after an update, and it uploads a fresh encrypted snapshot after it connects and after each graph change.
+
 ```sh
 make demo
 ```

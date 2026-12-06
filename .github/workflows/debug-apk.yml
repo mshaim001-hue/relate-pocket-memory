@@ -77,7 +77,7 @@ jobs:
 
       - name: Assemble debug APK
         working-directory: android
-        run: ./gradlew assembleDebug --stacktrace
+        run: ./gradlew assembleDebug -PversionCode="${GITHUB_RUN_NUMBER}" --stacktrace
 
       - name: Check the packaged native library
         run: |
