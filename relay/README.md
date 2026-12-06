@@ -62,7 +62,9 @@ npm ci
 npx wrangler login
 ```
 
-Edit `account_id` in `wrangler.toml`. `wrangler deploy` also creates the `OAUTH_KV` namespace on the first deploy (the binding has no `id`). To use an existing namespace, run `npx wrangler kv namespace create OAUTH_KV` and put its id in `wrangler.toml`. Replace `REPLACE_WITH_ACCOUNT_ID` with the account from `npx wrangler whoami`, or delete the line to use the account selected at login.
+`account_id` in `wrangler.toml` is the owner's account. To deploy elsewhere, replace it with the account from `npx wrangler whoami`, or delete the line to use the account selected at login. `wrangler deploy` created the `OAUTH_KV` namespace on the first deploy (the binding has no `id`). To use an existing namespace, run `npx wrangler kv namespace create OAUTH_KV` and put its id in `wrangler.toml`.
+
+The Worker answers on `https://mcp.underdot.net` (a Custom Domain, created by `wrangler deploy`) and on its `*.workers.dev` address. `workers_dev = true` is set on purpose: with `routes` present, Wrangler turns `workers.dev` off otherwise, and the phone uses that address. On `*.workers.dev`, Cloudflare's Browser Integrity Check refuses clients that send `User-Agent: Python-urllib/…` with error 1010, before the Worker runs. On `mcp.underdot.net` a Configuration Rule turns that check off for this host only. Publish links with `mcp.underdot.net`.
 
 Deploy the Worker first. `wrangler secret put` updates an existing Worker: when stdin is not a terminal it reads the secret from the pipe, then publishes it. Generate both values on that machine. Do not paste them into a chat or commit them.
 
