@@ -1,10 +1,19 @@
-# Pocket Memory relay. Account-specific values are placeholders.
-# Set account_id to the Cloudflare account that should own the Worker, or delete
-# the line and let `wrangler deploy` use the account from `wrangler login`.
+# Pocket Memory relay. account_id is the owner's Cloudflare account (not a secret).
+# To deploy to another account, change it or delete the line and let
+# `wrangler deploy` use the account from `wrangler login`.
 name = "pocket-memory-relay"
 main = "src/index.ts"
 compatibility_date = "2026-12-05"
-account_id = "REPLACE_WITH_ACCOUNT_ID"
+account_id = "3bc89b312a544d973f7a50b94a637646"
+# The relay also answers on its own hostname. Cloudflare creates the DNS record
+# on deploy. On this zone Browser Integrity Check is off for this host, so
+# agents whose HTTP client sends `Python-urllib` are not refused with error 1010
+# (that cannot be changed on *.workers.dev). The rule is a Configuration Rule in
+# the dashboard (Hostname equals mcp.underdot.net, Browser Integrity Check off).
+routes = [{ pattern = "mcp.underdot.net", custom_domain = true }]
+# Keep the old address too: the phone and existing agents use it.
+workers_dev = true
+preview_urls = false
 
 # Names only. Values are set with `wrangler secret put` and are not in this file.
 [secrets]

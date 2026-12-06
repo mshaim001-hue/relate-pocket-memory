@@ -70,13 +70,13 @@ Anyone who has the read link can read the whole graph through MCP, with no sign-
   "mcpServers": {
     "pocket-memory": {
       "type": "http",
-      "url": "https://<relay-host>/r/<READ_LINK_TOKEN>/mcp"
+      "url": "https://mcp.underdot.net/r/<READ_LINK_TOKEN>/mcp"
     }
   }
 }
 ```
 
-The link offers `get_schema` and `read_cypher` only. `propose_write` is refused, and `read_cypher` runs only statements the phone classifies as READ. Reads need the phone online. To turn every old link off, set a new secret: `openssl rand -hex 16 | npx wrangler secret put READ_LINK_TOKEN`.
+The link offers `get_schema` and `read_cypher` only. `propose_write` is refused, and `read_cypher` runs only statements the phone classifies as READ. Reads need the phone online. Use the `mcp.underdot.net` address in posts: on `*.workers.dev` Cloudflare refuses some HTTP clients (`Python-urllib`) with error 1010. To turn every old link off, set a new secret: `openssl rand -hex 16 | npx wrangler secret put READ_LINK_TOKEN`.
 
 ## Build
 
