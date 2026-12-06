@@ -50,6 +50,10 @@ export async function startRelay(vars: Record<string, string> = {}): Promise<Run
     String(inspector),
     "--persist-to",
     state,
+    // wrangler.toml routes the Worker to mcp.underdot.net. Without this, wrangler dev
+    // rewrites each request to http://mcp.underdot.net, which OAuth refuses (http off loopback).
+    "--local-upstream",
+    `127.0.0.1:${port}`,
     "--var",
     ...Object.entries(all).map(([key, value]) => `${key}:${value}`),
   ];
