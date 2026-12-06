@@ -34,6 +34,10 @@ Phone frames added for this: the relay sends `{"type":"auth_request","id","clien
 
 A token cannot write. The only tools behind `/mcp` are `get_schema`, `read_cypher` and `propose_write`, and the phone still asks before a proposal runs.
 
+## Read link
+
+`POST /r/<READ_LINK_TOKEN>/mcp` is MCP with no sign-in. `READ_LINK_TOKEN` is an optional Wrangler secret of at least 16 characters; without it, or with a wrong value, the path is `404`. `initialize` and `tools/list` are answered by the Worker and list only `get_schema` and `read_cypher`. Those two are forwarded to the phone. Every other tool, including `propose_write`, is refused with a JSON-RPC error. A new secret turns old links off.
+
 `AUTH_REQUEST_TTL_SECONDS` shortens the 5 minutes. Only the tests set it.
 
 ## Offline reads are not answered from the snapshot

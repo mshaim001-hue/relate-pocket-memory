@@ -13,9 +13,10 @@ import { startRelay, type RunningRelay } from "./support/relay";
 let relay: RunningRelay;
 let base: string;
 const redirectUri = "http://127.0.0.1:9/callback";
+const readLinkSecret = "read-link-secret-0123456789";
 
 beforeAll(async () => {
-  relay = await startRelay({ AUTH_REQUEST_TTL_SECONDS: "4" });
+  relay = await startRelay({ AUTH_REQUEST_TTL_SECONDS: "4", READ_LINK_TOKEN: readLinkSecret });
   base = relay.base;
 }, 120_000);
 
@@ -407,5 +408,48 @@ describe("requests that need care", () => {
     } finally {
       phone.close();
     }
+  });
+});
+
+describe("read link", () => {
+  const call = (path: string, method: string, params?: unknown) =>
+    fetch(`${base}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 7, method, params }),
+    });
+  const link = `/r/${readLinkSecret}/mcp`;
+
+  it("opens a session and lists only the read tools, with no sign-in", async () => {
+    const init = await call(link, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+    expect(init.status).toBe(200);
+    expect(((await init.json()) as { result: { serverInfo: { name: string } } }).result.serverInfo.name).toBe("pocket-memory-read");
+    const list = await call(link, "tools/list");
+    const tools = ((await list.json()) as { result: { tools: { name: string }[] } }).result.tools;
+    expect(tools.map((t) => t.name)).toEqual(["get_schema", "read_cypher"]);
+  });
+
+  it("reads through the phone and refuses propose_write", async () => {
+    let seen = "";
+    const phone = await MockPhone.connect(base, relay.phoneToken, (body) => {
+      seen = body;
+      return rpcAnswer(body);
+    });
+    try {
+      const read = await call(link, "tools/call", { name: "read_cypher", arguments: { query: "MATCH (n) RETURN n" } });
+      const text = ((await read.json()) as { result: { content: { text: string }[] } }).result.content[0]!.text;
+      expect(text).toBe("from the phone");
+      seen = "";
+      const write = await call(link, "tools/call", { name: "propose_write", arguments: { statement: "CREATE (:X)" } });
+      expect(((await write.json()) as { error: { message: string } }).error.message).toContain("read-only");
+      await new Promise((r) => setTimeout(r, 300));
+      expect(seen).toBe("");
+    } finally {
+      phone.close();
+    }
+  });
+
+  it("answers 404 for a wrong secret", async () => {
+    expect((await call("/r/wrong-secret-0123456789/mcp", "tools/list")).status).toBe(404);
   });
 });

@@ -10,6 +10,7 @@ import { AGENT_HEADER, OWNER, summarizeAgents, type GrantFacts } from "./agents"
 import { authorized, secretForPath, tokensEqual } from "./auth";
 import { isRequestId } from "./authRequests";
 import { pageHeaders, randomNonce, renderErrorPage, renderWaitPage } from "./pages";
+import { decideReadLink, readLinkAllowed, readLinkToken } from "./readLink";
 import { renderPublicStatus, statusFormat } from "./status";
 
 /**
@@ -106,6 +107,8 @@ async function relayFetch(request: Request, env: Env): Promise<Response> {
       env.RELAY_COMMIT,
     );
   }
+  const linkToken = readLinkToken(url.pathname);
+  if (linkToken != null) return readLinkFetch(request, env, linkToken);
   if (url.pathname === "/authorize") {
     return request.method === "GET" ? beginAuthorize(request, env) : methodNotAllowed("GET");
   }
@@ -123,6 +126,45 @@ async function relayFetch(request: Request, env: Env): Promise<Response> {
     return new Response("unauthorized", { status: 401 });
   }
   return ownerStub(env).fetch(request);
+}
+
+/** `/r/<secret>/mcp`: read the whole graph with only the link. See readLink.ts. */
+async function readLinkFetch(request: Request, env: Env, token: string): Promise<Response> {
+  if (!(await readLinkAllowed(token, env.READ_LINK_TOKEN))) {
+    return new Response("not found", { status: 404 });
+  }
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: readLinkCors() });
+  }
+  if (request.method !== "POST") {
+    return new Response("method not allowed", { status: 405, headers: { allow: "POST", ...readLinkCors() } });
+  }
+  const body = await request.text();
+  const decision = decideReadLink(body);
+  if (decision.kind === "accepted") return new Response(null, { status: 202, headers: readLinkCors() });
+  if (decision.kind === "answer") {
+    return new Response(decision.body, {
+      status: 200,
+      headers: { "content-type": "application/json", ...readLinkCors() },
+    });
+  }
+  const forwarded = await ownerStub(env).fetch(`${INTERNAL}/mcp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", [AGENT_HEADER]: "read-link" },
+    body,
+  });
+  const headers = new Headers(forwarded.headers);
+  for (const [key, value] of Object.entries(readLinkCors())) headers.set(key, value);
+  return new Response(forwarded.body, { status: forwarded.status, headers });
+}
+
+function readLinkCors(): Record<string, string> {
+  return {
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "POST, OPTIONS",
+    "access-control-allow-headers": "content-type, accept, mcp-protocol-version, mcp-session-id",
+    "cache-control": "no-store",
+  };
 }
 
 function phoneMethodAllowed(method: string, pathname: string): boolean {

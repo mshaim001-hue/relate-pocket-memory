@@ -61,6 +61,23 @@ The token reads the graph and proposes changes. It cannot write: `propose_write`
 
 Kiro keeps using the long `CLIENT_TOKEN` as a bearer token. It has not been checked against OAuth for remote servers. `relay/README.md` has the deploy steps and the endpoint list.
 
+## Share read access with a link
+
+Anyone who has the read link can read the whole graph through MCP, with no sign-in and no confirmation on the phone. It is meant for a post like "connect your agent and it will always know the active hackathons and results". Give people this JSON:
+
+```json
+{
+  "mcpServers": {
+    "pocket-memory": {
+      "type": "http",
+      "url": "https://<relay-host>/r/<READ_LINK_TOKEN>/mcp"
+    }
+  }
+}
+```
+
+The link offers `get_schema` and `read_cypher` only. `propose_write` is refused, and `read_cypher` runs only statements the phone classifies as READ. Reads need the phone online. To turn every old link off, set a new secret: `openssl rand -hex 16 | npx wrangler secret put READ_LINK_TOKEN`.
+
 ## Build
 
 Requirements: JDK 21, Android SDK 35, Android NDK `28.2.13676358`, rustup (the script installs Rust 1.99.1 and cargo-ndk 4.1.2). The phone or emulator ABI is `arm64-v8a`. `minSdk` is 26.

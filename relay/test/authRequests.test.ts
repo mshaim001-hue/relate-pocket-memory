@@ -8,6 +8,7 @@ import {
   newRequestId,
 } from "../src/authRequests";
 import { encodeAuthRequest, parsePhoneMessage } from "../src/phone";
+import { decideReadLink, readLinkAllowed, readLinkToken } from "../src/readLink";
 
 describe("sign-in request lifetime", () => {
   it("expires after five minutes by default", () => {
@@ -74,5 +75,33 @@ describe("connected agents", () => {
     expect(agents.map((x) => x.clientId)).toEqual(["b", "a"]);
     expect(agents[1]).toEqual({ clientId: "a", name: "Claude", connectedAt: 200_000, lastUsedAt: null, grants: 2 });
     expect(agents[0]!.name).toBe("b");
+  });
+});
+
+describe("read link", () => {
+  const rpc = (method: string, params?: unknown, id: unknown = 1) => JSON.stringify({ jsonrpc: "2.0", id, method, params });
+
+  it("finds the secret in the path", () => {
+    expect(readLinkToken("/r/abc/mcp")).toBe("abc");
+    expect(readLinkToken("/r/abc/mcp/")).toBe("abc");
+    expect(readLinkToken("/r/abc")).toBeNull();
+    expect(readLinkToken("/mcp")).toBeNull();
+  });
+
+  it("forwards reads and refuses writes and unknown tools", () => {
+    expect(decideReadLink(rpc("tools/call", { name: "read_cypher", arguments: { query: "MATCH (n) RETURN n" } }))).toEqual({ kind: "forward" });
+    expect(decideReadLink(rpc("tools/call", { name: "get_schema" }))).toEqual({ kind: "forward" });
+    const write = decideReadLink(rpc("tools/call", { name: "propose_write", arguments: { statement: "CREATE (:X)" } }));
+    expect(write.kind).toBe("answer");
+    expect(write.kind === "answer" && JSON.parse(write.body).error.code).toBe(-32601);
+    expect(decideReadLink(rpc("tools/call", { name: "other" })).kind).toBe("answer");
+    expect(decideReadLink(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }))).toEqual({ kind: "accepted" });
+  });
+
+  it("needs a secret of at least 16 characters", async () => {
+    expect(await readLinkAllowed("short", "short")).toBe(false);
+    expect(await readLinkAllowed("x", undefined)).toBe(false);
+    expect(await readLinkAllowed("0123456789abcdef", "0123456789abcdef")).toBe(true);
+    expect(await readLinkAllowed("0123456789abcdeX", "0123456789abcdef")).toBe(false);
   });
 });
