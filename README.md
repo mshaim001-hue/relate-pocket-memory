@@ -1,118 +1,144 @@
-# Pocket Memory — built on Relate
+# Pocket Memory, built on Relate
 
-Pocket Memory is an Android app that keeps a personal knowledge graph on the phone. Relationships are the model, not a side store: platforms, channels, posts, and the links between them are nodes and edges in [Relate](https://github.com/relatedb/relate). You can browse that graph, search it, edit it by hand, and let an MCP agent read it. An agent cannot change it until you approve the write on the phone.
+Your agents' memory, on your phone: a [Relate](https://github.com/relatedb/relate) graph that any MCP agent can read and can change only with your approval.
 
-This repository is the phase-1 scaffold for the Relate hackathon. The screens and the write gate run on an in-memory graph when the native library is not loaded. When `librelate_ffi.so` is packaged, the same screens talk to Relate through its Java client.
+Pocket Memory is an independent hackathon project built with Relate. It is not made or endorsed by Neo4j.
+
+## Use case
+
+AI assistants usually keep your memory on the vendor's side, and an agent with write access can change it without you noticing. Pocket Memory keeps one personal knowledge graph on **your phone**. Any agent that speaks MCP can read it. An agent cannot write to it directly: it can only *propose* a write, and you approve or reject the proposal on the phone. Because the memory belongs to you and not to one assistant, you do not depend on any single AI agent. You can see everything saved, keep it with you, and if an agent stops working for you — whether it hits a limit or you simply want a different one — you revoke its access, switch agents, and give the new one the exact same memory. The graph is schema-free and works for any personal or work context (projects, contacts, decisions, notes); in the demo, it tracks AI hackathons and posts for my English Telegram channel [Harness First](https://t.me/harnessfirst) as one concrete example.
+
+Example relationships from the demo graph (any node labels and edges work):
+
+- which **platform** a **channel** lives on, which **post** was published where, and which **hackathon** a post is about;
+- which **agent** found a hackathon (`(:Agent)-[:FOUND]->(:Hackathon)`);
+- which **write an agent proposed**, why, and what was decided. Each proposal is a `(:Change)` node that stores the agent, the reason, the statement and the status. A remembered "Always allow" is a `(:Rule)` node linked to the `(:Change)` that created it (`CREATED_FROM`), and auto-approved changes link to their rule (`APPROVED_BY`).
 
 ## How it uses Relate
 
-Relate runs embedded, in **single-file** mode (`pocket.rl` in the app's private files directory).
+- **Mode: single file.** The phone keeps the whole memory in `pocket.rl` in the app's private files directory (`/data/user/0/dev.underdot.pocketmemory/files/pocket.rl`).
+- **Why this mode:** one file is the whole memory. A backup is a copy of the file, and moving the memory to another assistant means moving the file. Relate runs embedded in the app, so there is no database server on the phone.
+- **What the graph models:** content nodes such as `Platform`, `Channel`, `Post` and `Hackathon`, and `Agent` nodes, plus the approval record `Change` and `Rule`. The graph screen hides `Change` and `Rule`. Labels and relationships are the questions the app asks, not a JSON blob behind a repository interface.
+- **Relate features used:** the embedded engine through the Java client (JNA) and a native `librelate_ffi.so` for Android arm64-v8a; Cypher for reads and writes; `Connection.classify` to tell `READ` statements from everything else; transactions (`begin` / `commit`, rollback on failure) to apply an approved write.
+- **Upstream code:** the Relate engine and the Java client sources come from https://github.com/relatedb/relate at commit `787c69e99e4f323b7abe79de79ccd066aa63cd54` (the 1.5.1 client sources), under Apache-2.0. There is no published Android AAR, so `scripts/build-relate-android.sh` builds `librelate_ffi.so` with cargo-ndk and NDK r28 (16 KB alignment is checked) and stages the Java client.
 
-One file is the whole store: copy it and you have moved the memory to another assistant, and a backup is that same file. A judge can open a copy with the Relate CLI without a phone. The app does not treat Relate as a blob of JSON behind a repository interface. Labels and relationships are the questions the product asks (which platform a post was published on, which account is closed, which write an agent proposed).
+## Architecture
 
-The Java client is `ai.relatedb:relate` from `clients/java` at commit `787c69e99e4f323b7abe79de79ccd066aa63cd54` (the 1.5.1 client sources; Android FFI is the upstream `scripts/build-android.sh` from that commit, ADR-0750). There is no published Android AAR, so this repo builds `librelate_ffi.so` for `arm64-v8a` with cargo-ndk and NDK r28, which links 16 KB ELF alignment by default. The build checks that every `PT_LOAD` segment is 16 KB aligned, strips the library, and copies it to `jniLibs`. The `.so` is not committed.
-
-On Android the client loads the library by name through JNA's Android archive (`net.java.dev.jna:jna` AAR). `android.jar` has no `java.util.HexFormat`, so the build script replaces that one helper in the staged `NativeLoader` with the same lowercase hex. The staged sources are gitignored.
-
-Reads and writes are split with `Connection.classify`. `read_cypher` runs only a statement classified as `READ`. Anything else becomes a proposal. On the Relate backend, Allow, Always allow similar, and a matching rule are the paths that execute it, each inside a transaction (`begin` / `commit`, `rollback` on failure). The in-memory stub records the decision and does not execute Cypher. A remembered rule is a `(:Rule)` node linked to the `(:Change)` that created it. The shape ignores literal values. DELETE and DETACH DELETE cannot be remembered.
-
-## What is verified and what is stubbed
-
-Verified in unit tests, without a device:
-
-- `get_schema`, `read_cypher`, and `propose_write` answer JSON-RPC `tools/call`.
-- A write sent to `read_cypher` is refused and does not add nodes.
-- `propose_write` stores a pending proposal and does not add nodes.
-- Approving that proposal on the in-memory store still does not execute the statement.
-- `POST /mcp` on the local Ktor server returns a schema response.
-
-Not verified here:
-
-- Loading `librelate_ffi.so` on an emulator or a phone, and running Cypher against `pocket.rl`.
-- The judge command. `make demo` prints a placeholder and exits. It does not start Relate or a web viewer yet.
-- The change-journal nodes `(:Change)` and LAN discovery.
-- The Android side of agent sign-in (the `auth_request` card, notification and Connected agents screen). The frame parsing and the waiting list are unit tested in `:mcp`. The Compose screens and the service compile and the existing layout tests pass, but they have not run on a device or emulator, and the new cards have no layout test.
-- Sign-in with Claude, Codex or MCP Inspector against a deployed relay. The relay's own tests drive the full flow against `wrangler dev` (see `relay/README.md`).
-- A phone or emulator actually dialing the relay. The Worker and the Android client are implemented. Offline `get_schema` and `read_cypher` return `phone offline` because the snapshot in the Durable Object is AES-GCM ciphertext and the Worker has no key. See `relay/README.md`.
-
-The debug APK workflow builds the native library and uploads the APK. That checks the compile and the 16 KB alignment. It does not boot Android.
-
-The phone has a Settings screen for the relay URL and the phone token. The token is stored with EncryptedSharedPreferences and is not logged. Connect opens a foreground service so the socket can stay up with the screen off. Queued `propose_write` calls show up on Approvals with Allow, Always allow, and Reject. Always allow stores a `(:Rule)` linked to the `(:Change)` that created it. A later write from the same agent with the same shape (operations, labels, relationship types; not the literal values) is applied and logged as `auto-approved`. DELETE and DETACH DELETE are never auto-approved. The Rules screen lists rules, the auto-approve count, and a one-tap revoke. The first launch seeds a demo graph when the store is empty.
-
-`GET /` on the relay is a public status page for judges. See `relay/README.md`.
-
-## Connect any agent: give it the address
-
-An agent that speaks MCP over HTTP needs one thing from you: the relay address with `/mcp` on the end, for example `https://pocket-memory-relay.<your-subdomain>.workers.dev/mcp`. There is no token to copy and no file to edit. The agent signs in by the MCP authorization standard (OAuth 2.1 with PKCE, dynamic client registration), and you confirm on the phone.
-
-You still add that address once to the agent's own list of connectors. That step is the agent's, not ours:
-
-- **Claude:** Settings, Connectors, **Add custom connector**, paste the address.
-- **Codex:** run `codex mcp add pocket-memory --url https://<relay-host>/mcp` in your terminal.
-- **MCP Inspector:** `npx @modelcontextprotocol/inspector`, transport Streamable HTTP, the same address, then **Open Auth Settings** and run the guided flow.
-
-What happens next:
-
-1. The agent opens a browser page that says **Confirm on your phone**. It has no password field.
-2. The phone shows a notification and a card on Approvals: "*name* asks for access". **Allow** or **Reject**. With no answer in 5 minutes the request expires.
-3. On Allow the browser returns to the agent, which now holds a token (1 hour, renewed by a 30-day refresh token).
-
-The token reads the graph and proposes changes. It cannot write: `propose_write` still waits for your Allow on Approvals, one write at a time. Settings, **Connected agents** lists each agent with the time it last called, and **Disconnect** ends that agent's access without touching the others.
-
-Kiro keeps using the long `CLIENT_TOKEN` as a bearer token. It has not been checked against OAuth for remote servers. `relay/README.md` has the deploy steps and the endpoint list.
-
-## Share read access with a link
-
-Anyone who has the read link can read the whole graph through MCP, with no sign-in and no confirmation on the phone. It is meant for a post like "connect your agent and it will always know the active hackathons and results". Give people this JSON:
-
-```json
-{
-  "mcpServers": {
-    "pocket-memory": {
-      "type": "http",
-      "url": "https://mcp.underdot.net/r/<READ_LINK_TOKEN>/mcp"
-    }
-  }
-}
+```
+ Agent (any MCP client: Claude, Codex, ChatGPT connectors, MCP Inspector ...)
+        | HTTPS  POST /mcp   (OAuth 2.1 + PKCE, or a read-only link)
+        v
+ Cloudflare Worker + Durable Object   (relay: a tunnel, not a database)
+        ^  outbound WebSocket, dialled by the phone
+        |
+ Phone: foreground service -> Kotlin MCP server
+            get_schema      -> Relate
+            read_cypher     -> run only if classified READ, otherwise refuse
+            propose_write   -> (:Change {status: "pending"}) -> Approvals screen
+                               Allow / Always allow for similar writes / Reject
+                               Allow -> transaction -> Relate store pocket.rl
 ```
 
-The link offers `get_schema` and `read_cypher` only. `propose_write` is refused, and `read_cypher` runs only statements the phone classifies as READ. Reads need the phone online. Use the `mcp.underdot.net` address in posts: on `*.workers.dev` Cloudflare refuses some HTTP clients (`Python-urllib`) with error 1010. To turn every old link off, set a new secret: `openssl rand -hex 16 | npx wrangler secret put READ_LINK_TOKEN`.
+- The relay forwards JSON-RPC to the phone over the phone's outbound WebSocket. It never applies a write, and it holds only an AES-GCM encrypted snapshot made with a non-exportable Android Keystore key, which the Worker cannot decrypt.
+- While the phone is offline, `get_schema` and `read_cypher` return `phone offline`. `propose_write` is queued and delivered to the phone when it reconnects, where it becomes a proposal.
+- A connected agent can read the graph and propose changes. It cannot write.
 
-## Build
+## Setup and run
 
-Requirements: JDK 21, Android SDK 35, Android NDK `28.2.13676358`, rustup (the script installs Rust 1.99.1 and cargo-ndk 4.1.2). The phone or emulator ABI is `arm64-v8a`. `minSdk` is 26.
+Prerequisites: JDK 21, Android SDK 35, Android NDK `28.2.13676358`, rustup (the script installs Rust 1.99.1 and cargo-ndk 4.1.2). The app targets Android 8+ (`minSdk` 26), `arm64-v8a`.
+
+### 1. Build and install the app
 
 ```sh
 export ANDROID_HOME="$HOME/android-sdk"   # or the SDK you already have
-bash scripts/build-relate-android.sh      # clones Relate, builds the .so, stages Java
+bash scripts/build-relate-android.sh      # clones Relate, builds librelate_ffi.so, stages the Java client
 cd android && ./gradlew :mcp:test assembleDebug
+# APK: android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-`SKIP_NATIVE=1 bash scripts/build-relate-android.sh` only stages the Java client, which is enough to compile the app. Without the `.so`, the process logs that Relate did not open and uses the in-memory graph.
+`SKIP_NATIVE=1 bash scripts/build-relate-android.sh` stages only the Java client. Without the native library the app logs that Relate did not open and uses an in-memory graph, which is only a stub. GitHub Actions (`.github/workflows/debug-apk.yml`) runs the same build and uploads the APK as the `pocket-memory-debug-apk` artifact.
 
-The debug APK is `android/app/build/outputs/apk/debug/app-debug.apk`. GitHub Actions (`.github/workflows/debug-apk.yml`) runs the same native build and uploads that APK as `pocket-memory-debug-apk`.
+The first launch seeds a small demo graph (platforms, channels, posts and a hackathon) when the store is empty.
 
-Every debug build is signed with the committed keystore `android/app/debug.keystore` (alias `androiddebugkey`, store and key password `android`). CI sets `versionCode` from `GITHUB_RUN_NUMBER`, so a later APK installs over the previous one and keeps the on-phone graph. The signing certificate SHA-256 is `B8:C2:BD:4E:C6:6C:41:D7:D6:05:74:93:32:63:3C:DF:BC:9D:41:96:D9:AA:D6:96:94:AB:FF:FB:78:A5:66:C1`.
-
-Once a relay URL and phone token are saved, the app connects on launch, after reboot, and after an update, and it uploads a fresh encrypted snapshot after it connects and after each graph change.
+### 2. Deploy the relay (your own Cloudflare account)
 
 ```sh
-make demo
+cd relay
+npm ci
+npx wrangler login
+npx wrangler deploy
+openssl rand -hex 32 | npx wrangler secret put PHONE_TOKEN
+openssl rand -hex 32 | npx wrangler secret put CLIENT_TOKEN
 ```
+
+Before deploying, set `account_id` and the custom-domain route in `relay/wrangler.toml` for your own account and zone, or remove the route to use the `*.workers.dev` address. Then open the app, go to Settings, enter your relay URL and the phone token, and tap Connect. The full endpoint list and notes are in [`relay/README.md`](relay/README.md). A public status page is served at the relay root and as `/status`; it shows whether the relay is up and whether the phone is connected, and no graph contents.
+
+### 3. Connect an agent
+
+Give the agent the relay address with `/mcp` at the end, for example `https://<your-relay-host>/mcp`.
+
+A live relay is running at `https://mcp.underdot.net/mcp` (public status page: https://mcp.underdot.net/). It uses standard MCP OAuth with no keys in this repo: connecting triggers a consent card on the author's phone (access requires the phone to be online and approved). For independent testing, deploy your own relay in step 2.
+
+- Claude: Settings, Connectors, Add custom connector.
+- Codex: `codex mcp add pocket-memory --url https://<your-relay-host>/mcp`
+- MCP Inspector: `npx @modelcontextprotocol/inspector`, transport Streamable HTTP.
+
+The agent opens a browser page that says **Confirm on your phone**. The phone shows a consent card, **Allow** or **Reject**; an unanswered request expires after 5 minutes. On Allow the agent gets a token (1 hour, renewed by a 30-day refresh token). Settings, **Connected agents** lists each agent and lets you disconnect one without touching the others.
+
+### 4. See a write go through the gate
+
+From the connected agent, call `propose_write` with a Cypher statement and a reason. The phone shows it on **Approvals**. **Allow** applies it inside a transaction, **Reject** drops it, and **Always allow for similar writes** also stores a rule for later writes with the same shape (operations, labels and relationship types, not the literal values). DELETE and DETACH DELETE are never auto-approved. The **Rules** screen lists the rules with a Revoke button. Then `read_cypher` shows the result.
+
+### Seeing the graph without a phone
+
+The persistent store lives on the phone, and the demo video shows it there. The repo does not contain a copy of a store. To look at a store file you copied from a phone, use the Relate CLI (install from https://relatedb.ai/docs/get-started/install):
+
+```sh
+relate -d pocket.rl "MATCH (n) RETURN labels(n) AS labels, count(*) AS n"
+```
+
+## Where the data lives
+
+- On the phone: `pocket.rl`, a single-file Relate store in the app's private files directory.
+- In the relay: only the AES-GCM encrypted snapshot in the Durable Object. The relay has no key for it.
+- In this repository: the seed data of the first-launch demo graph is in `android/mcp/src/main/kotlin/dev/underdot/pocketmemory/data/DemoGraph.kt`. There is no store file in the repo.
+
+## Security model
+
+- Agents read freely and can only propose writes. The approval screen is the only path that runs a write.
+- `read_cypher` refuses any statement that Relate does not classify as `READ`.
+- DELETE and DETACH DELETE are never auto-approved.
+- Agent sign-in uses OAuth 2.1 with PKCE and dynamic client registration, confirmed on the phone. Requests expire after 5 minutes, and at most 5 can wait at once.
+- An optional read link gives read-only MCP access (`get_schema` and `read_cypher`) to anyone who has the link. Treat it as a secret and rotate it by setting a new `READ_LINK_TOKEN`.
+- Relay secrets (`PHONE_TOKEN`, `CLIENT_TOKEN`, `READ_LINK_TOKEN`) are Wrangler secrets and are never committed. The phone stores its relay token with EncryptedSharedPreferences.
+- The debug APK is signed with the committed debug keystore `android/app/debug.keystore`, which uses the standard Android debug password. It is for development only.
+- The local MCP server, started by **Start MCP**, binds to `0.0.0.0:8765` and has no sign-in. Do not use it on a network you do not trust.
+
+## Tests
+
+```sh
+cd android && ./gradlew :mcp:test          # MCP tools, write gate, approval rules
+cd android && ./gradlew :app:testDebugUnitTest   # layout checks
+cd relay && npm test && npm run typecheck  # relay, including the OAuth flow against wrangler dev
+```
+
+## Prior work and AI use
+
+- The project was started on 2026-12-05, during the contest period.
+- Third-party code: the upstream Relate engine and Java client (Apache-2.0), JNA, Ktor, Jetpack Compose and AndroidX, and `@cloudflare/workers-oauth-provider`.
+- Most of the code was written by Cursor cloud agents under the author's direction. The two agents used in the demo are AI assistants. The demo video uses a synthetic voiceover. Pocket Memory itself calls no LLM and needs no API key.
 
 ## Layout
 
 | Path | Role |
 |---|---|
-| `android/app` | Compose UI: graph, node detail, approvals, rules, and relay settings. Search sits on the graph. Add and edit are a button. Query is in the graph menu. |
-| `android/mcp` | MCP JSON-RPC (`POST /mcp`) and the `GraphStore` interface, including the in-memory stub |
+| `android/app` | Compose UI: graph, node detail, approvals, rules, relay settings |
+| `android/mcp` | MCP JSON-RPC (`POST /mcp`), the `GraphStore` interface and the in-memory stub |
 | `android/relate-client` | Upstream Java client, compiled into the app, plus JNA |
-| `scripts/build-relate-android.sh` | Pinned Relate checkout, `librelate_ffi.so`, Java sources |
-| `docs/PLAN.md` | Project plan |
-| `relay/` | Cloudflare Worker and Durable Object. The phone dials out; MCP clients use `POST /mcp`. Deploy steps are in `relay/README.md` |
+| `scripts/build-relate-android.sh` | Pinned Relate checkout, `librelate_ffi.so`, staged Java sources |
+| `relay/` | Cloudflare Worker and Durable Object |
+| `docs/PLAN.md` | Project plan (Russian) |
 
-The MCP server binds to `0.0.0.0:8765` only after you tap **Start MCP**. That local server has no sign-in. Do not expose that port on a network you do not trust. The approval screen is the write gate.
+## License
 
-## License of upstream code
-
-The Relate engine and Java client are Apache-2.0, from https://github.com/relatedb/relate at the commit named above. This scaffold does not ship their logo or imply that Neo4j approves the app.
+Pocket Memory is released under the MIT License, see [LICENSE](LICENSE). The Relate engine and Java client are Apache-2.0, see https://github.com/relatedb/relate.
